@@ -2528,7 +2528,11 @@ impl Tool for DelegateTool {
         }
 
         // --- Parallel mode ---
-        if let Some(parallel_agents) = args.get("parallel").and_then(|v| v.as_array()) {
+        if let Some(parallel_agents) = args
+            .get("parallel")
+            .and_then(|v| v.as_array())
+            .filter(|agents| !agents.is_empty())
+        {
             return self.execute_parallel(parallel_agents, &args).await;
         }
 
@@ -13000,18 +13004,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parallel_empty_list_rejected() {
-        let tool = DelegateTool::new(sample_agents(), None, test_security());
-        let result = tool
+    async fn delegate_parallel_empty_list_uses_single_agent() {
+        let (server, captured) = start_scripted_chat_server(&[
+            json!({"choices": [{"message": {"content": "single agent completed"}}]}),
+        ])
+        .await;
+        let fixture = delegate_memory_fixture(Some(server.uri.clone())).await;
+        let result = fixture
+            .tool
             .execute(json!({
                 "parallel": [],
+                "agent": "target",
                 "prompt": "test"
             }))
             .await
             .unwrap();
 
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("at least one agent"));
+        assert!(result.success, "{result:?}");
+        assert!(result.output.contains("single agent completed"));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delegate_parallel_empty_list_requires_agent() {
+        let tool = DelegateTool::new(sample_agents(), None, test_security());
+        let error = tool
+            .execute(json!({
+                "parallel": [],
+                "prompt": "test"
+            }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "Missing 'agent' parameter");
     }
 
     #[tokio::test]
