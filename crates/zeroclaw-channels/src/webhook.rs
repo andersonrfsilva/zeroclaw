@@ -34,16 +34,19 @@ struct IncomingWebhook {
     content: String,
     #[serde(default)]
     thread_id: Option<String>,
+    request_id: Option<String>,
 }
 
 /// Outgoing webhook payload format.
 #[derive(Debug, Serialize)]
-struct OutgoingWebhook {
-    content: String,
+struct OutgoingWebhook<'a> {
+    content: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    thread_id: Option<String>,
+    thread_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    recipient: Option<String>,
+    recipient: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<&'a str>,
 }
 
 impl WebhookChannel {
@@ -168,7 +171,7 @@ impl WebhookChannel {
         &self,
         client: &reqwest::Client,
         send_url: &str,
-        payload: &OutgoingWebhook,
+        payload: &OutgoingWebhook<'_>,
     ) -> AttemptOutcome {
         let mut request = match self.send_method.as_str() {
             "PUT" => client.put(send_url),
@@ -370,7 +373,19 @@ async fn handle_webhook(
         return StatusCode::BAD_REQUEST;
     }
 
-    let seq = state.counter.fetch_add(1, Ordering::Relaxed);
+    // An opaque, signed turn identifier travels in the existing reply anchor.
+    // Leave thread_ts unchanged: it defines the conversation, not the turn.
+    let id = if let Some(request_id) = payload.request_id {
+        if !valid_request_id(&request_id)
+            || payload.thread_id.as_ref().is_none_or(|id| id.is_empty())
+        {
+            return StatusCode::BAD_REQUEST;
+        }
+        format!("{CORRELATED_ID_PREFIX}{request_id}")
+    } else {
+        let seq = state.counter.fetch_add(1, Ordering::Relaxed);
+        format!("webhook_{seq}")
+    };
 
     #[allow(clippy::cast_possible_truncation)]
     let timestamp = std::time::SystemTime::now()
@@ -384,7 +399,7 @@ async fn handle_webhook(
         .unwrap_or_else(|| payload.sender.clone());
 
     let msg = ChannelMessage {
-        id: format!("webhook_{seq}"),
+        id,
         sender: payload.sender,
         reply_target,
         content: payload.content,
@@ -406,13 +421,33 @@ async fn handle_webhook(
     StatusCode::OK
 }
 
-#[async_trait]
-impl Channel for WebhookChannel {
-    fn name(&self) -> &str {
-        "webhook"
-    }
+const CORRELATED_ID_PREFIX: &str = "webhook_request:";
 
-    async fn send(&self, message: &SendMessage) -> Result<()> {
+fn valid_request_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn reply_request_id(message: &SendMessage) -> Option<&str> {
+    message
+        .in_reply_to
+        .as_deref()
+        .and_then(|id| id.strip_prefix(CORRELATED_ID_PREFIX))
+        .filter(|id| valid_request_id(id))
+}
+
+// Router callbacks carry a per-route credential. Never follow redirects or
+// use HTTP proxy settings intended for model/provider traffic.
+static CALLBACK_CLIENT: std::sync::LazyLock<Result<reqwest::Client, reqwest::Error>> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
+    });
+
+impl WebhookChannel {
+    async fn send_webhook(&self, message: &SendMessage, request_id: Option<&str>) -> Result<()> {
         let Some(ref send_url) = self.send_url else {
             ::zeroclaw_log::record!(
                 DEBUG,
@@ -422,21 +457,30 @@ impl Channel for WebhookChannel {
             return Ok(());
         };
 
-        let client = self.http_client();
+        let outbound_client;
+        let client = if request_id.is_some() {
+            CALLBACK_CLIENT
+                .as_ref()
+                .map_err(|err| anyhow::anyhow!("{err}"))?
+        } else {
+            outbound_client = self.http_client();
+            &outbound_client
+        };
         let payload = OutgoingWebhook {
-            content: message.content.clone(),
-            thread_id: message.thread_ts.clone(),
-            recipient: if message.recipient.is_empty() {
-                None
-            } else {
-                Some(message.recipient.clone())
-            },
+            content: &message.content,
+            thread_id: message.thread_ts.as_deref(),
+            recipient: Some(message.recipient.as_str()).filter(|id| !id.is_empty()),
+            request_id,
         };
 
-        let total_attempts = self.max_retries.saturating_add(1);
+        let total_attempts = if request_id.is_some() {
+            1
+        } else {
+            self.max_retries.saturating_add(1)
+        };
 
         for attempt in 0..total_attempts {
-            let outcome = self.attempt_send(&client, send_url, &payload).await;
+            let outcome = self.attempt_send(client, send_url, &payload).await;
 
             match outcome {
                 AttemptOutcome::Success => return Ok(()),
@@ -484,6 +528,26 @@ impl Channel for WebhookChannel {
         }
 
         anyhow::bail!("webhook send exhausted retries without a terminal result")
+    }
+}
+
+#[async_trait]
+impl Channel for WebhookChannel {
+    fn name(&self) -> &str {
+        "webhook"
+    }
+
+    async fn send(&self, message: &SendMessage) -> Result<()> {
+        // The orchestrator uses send() for provider failures and notices.
+        // Only its final answer may spend a router request.
+        if reply_request_id(message).is_some() {
+            return Ok(());
+        }
+        self.send_webhook(message, None).await
+    }
+
+    async fn send_final(&self, message: &SendMessage) -> Result<()> {
+        self.send_webhook(message, reply_request_id(message)).await
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
@@ -794,27 +858,87 @@ mod tests {
     #[test]
     fn outgoing_payload_serializes_content() {
         let payload = OutgoingWebhook {
-            content: "response".into(),
-            thread_id: Some("t1".into()),
-            recipient: Some("zeroclaw_user".into()),
+            content: "response",
+            thread_id: Some("t1"),
+            recipient: Some("zeroclaw_user"),
+            request_id: Some("0123456789abcdef0123456789abcdef"),
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["content"], "response");
         assert_eq!(json["thread_id"], "t1");
         assert_eq!(json["recipient"], "zeroclaw_user");
+        assert_eq!(json["request_id"], "0123456789abcdef0123456789abcdef");
     }
 
     #[test]
     fn outgoing_payload_omits_none_fields() {
         let payload = OutgoingWebhook {
-            content: "response".into(),
+            content: "response",
             thread_id: None,
             recipient: None,
+            request_id: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["content"], "response");
         assert!(json.get("thread_id").is_none());
         assert!(json.get("recipient").is_none());
+        assert!(json.get("request_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn webhook_router_contract_preserves_request_identity() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        let mut ch = make_channel_to(&format!("{}/callback", mock.uri()));
+        ch.auth_header = Some("Bearer route-credential".into());
+        let (port, mut rx, _jh) = spawn_webhook(make_channel_with_alias("roteador")).await;
+        let ids = [
+            "1234567890abcdef1234567890abcdef",
+            "abcdef1234567890abcdef1234567890",
+        ];
+
+        for request_id in ids {
+            let body = serde_json::json!({
+                "sender": "member", "content": "hello",
+                "thread_id": "financas", "request_id": request_id
+            });
+            assert_eq!(post_signed(port, "mysecret", &body).await, 200);
+        }
+        let bad = serde_json::json!({
+            "sender": "member", "content": "hello",
+            "thread_id": "financas", "request_id": "financas"
+        });
+        assert_eq!(post_signed(port, "mysecret", &bad).await, 400);
+
+        let first = rx.recv().await.unwrap();
+        let second = rx.recv().await.unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            crate::orchestrator::conversation_history_key(&first),
+            crate::orchestrator::conversation_history_key(&second)
+        );
+        for (msg, id) in [(&second, ids[1]), (&first, ids[0])] {
+            Mock::given(method("POST"))
+                .and(path("/callback"))
+                .and(header("Authorization", "Bearer route-credential"))
+                .and(body_json(serde_json::json!({
+                    "content": "final", "recipient": "financas",
+                    "thread_id": "financas", "request_id": id
+                })))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&mock)
+                .await;
+            ch.send(&SendMessage::reply_to(msg, "provider error"))
+                .await
+                .unwrap();
+            ch.send_final(&SendMessage::reply_to(msg, "final"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(mock.received_requests().await.unwrap().len(), 2);
     }
 
     #[tokio::test]
