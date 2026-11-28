@@ -1155,17 +1155,33 @@ const MAX_CONCURRENT_STOP_REPLIES: usize = 8;
 /// the overload or stop outcome is already recorded in the log either way.
 const NOTICE_SEND_TIMEOUT_SECS: u64 = 30;
 
+async fn send_native_command_ack(
+    channel: &dyn Channel,
+    message: &SendMessage,
+) -> anyhow::Result<()> {
+    // A correlated webhook's final callback completes the command request.
+    #[cfg(feature = "channel-webhook")]
+    if channel.name() == "webhook" && crate::webhook::reply_request_id(message).is_some() {
+        return channel.send_final(message).await;
+    }
+    channel.send(message).await
+}
+
 /// Send one best-effort notice, abandoning delivery after
 /// [`NOTICE_SEND_TIMEOUT_SECS`] so tracked notice tasks always retire.
 async fn send_notice_with_timeout(
     channel: Arc<dyn Channel>,
     message: SendMessage,
     kind: &'static str,
+    native_command: bool,
 ) {
-    if tokio::time::timeout(
-        Duration::from_secs(NOTICE_SEND_TIMEOUT_SECS),
-        channel.send(&message),
-    )
+    if tokio::time::timeout(Duration::from_secs(NOTICE_SEND_TIMEOUT_SECS), async {
+        if native_command {
+            send_native_command_ack(channel.as_ref(), &message).await
+        } else {
+            channel.send(&message).await
+        }
+    })
     .await
     .is_err()
     {
@@ -1474,6 +1490,7 @@ fn send_conversation_busy(
                 channel,
                 SendMessage::new(reply, &reply_target).in_thread(thread_ts),
                 "busy_notice",
+                false,
             )
             .await;
         });
@@ -5617,7 +5634,13 @@ async fn handle_runtime_command_for_delivery(
         ),
     };
 
-    if let Err(err) = channel.send(&SendMessage::reply_to(msg, response)).await {
+    let reply = SendMessage::reply_to(msg, response);
+    let result = if msg.content.trim().eq_ignore_ascii_case("/new") {
+        send_native_command_ack(channel.as_ref(), &reply).await
+    } else {
+        channel.send(&reply).await
+    };
+    if let Err(err) = result {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -12500,7 +12523,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                         let send_msg = stop_reply_message(&msg, reply);
                         notice_tasks.spawn(async move {
                             let _reply_permit = reply_permit;
-                            send_notice_with_timeout(channel, send_msg, "stop_ack").await;
+                            send_notice_with_timeout(channel, send_msg, "stop_ack", true).await;
                         });
                     }
                     Err(_) => {
@@ -26643,6 +26666,146 @@ api_key = "anthropic-key"
             hooks,
             Arc::new(NoopObserver),
         )
+    }
+
+    #[cfg(feature = "channel-webhook")]
+    #[tokio::test]
+    async fn correlated_webhook_native_commands_ack_and_stay_sender_scoped() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let callback = MockServer::start().await;
+        let (ack_tx, mut acks) = tokio::sync::mpsc::unbounded_channel();
+        Mock::given(method("POST"))
+            .and(path("/callback"))
+            .and(header("Authorization", "Bearer test-route"))
+            .respond_with(move |request: &wiremock::Request| {
+                ack_tx
+                    .send(request.body_json::<serde_json::Value>().unwrap())
+                    .unwrap();
+                ResponseTemplate::new(200)
+            })
+            .expect(3)
+            .mount(&callback)
+            .await;
+        let channel = Arc::new(crate::webhook::WebhookChannel::new(
+            "roteador".into(),
+            0,
+            None,
+            Some(format!("{}/callback", callback.uri())),
+            None,
+            Some("Bearer test-route".into()),
+            None,
+            None,
+            None,
+            None,
+        ));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(GatedCallSequenceProvider {
+            classifier_gate: false,
+            gate_first_history_call: true,
+            first_gated_call_started: started.clone(),
+            release: Default::default(),
+            calls: Default::default(),
+            completed: Default::default(),
+            classifier_calls: Default::default(),
+            history_calls: Default::default(),
+            in_flight: Default::default(),
+            peak_in_flight: Default::default(),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            provider.clone(),
+            Default::default(),
+            Default::default(),
+            "test-provider",
+            None,
+        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace_file = tmp.path().join("keep.txt");
+        std::fs::write(&workspace_file, "untouched").unwrap();
+        let store: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
+        let setup = Arc::get_mut(&mut ctx).unwrap();
+        setup.session_store = Some(store.clone());
+        setup.workspace_dir = Arc::new(tmp.path().to_path_buf());
+
+        let message = |person: &str, id: u8, content: &str| ChannelMessage {
+            sender: person.into(),
+            id: format!("webhook_request:{id:032x}"),
+            reply_target: "same-group".into(),
+            thread_ts: Some("same-group".into()),
+            channel: "webhook".into(),
+            channel_alias: Some("roteador".into()),
+            content: content.into(),
+            ..Default::default()
+        };
+        let alice = message("alice", 1, "/new");
+        let bob = message("bob", 2, "/stop");
+        let alice_key = runtime_conversation_history_key(&ctx, &alice);
+        let bob_key = runtime_conversation_history_key(&ctx, &bob);
+        for (key, person) in [(&alice_key, "alice"), (&bob_key, "bob")] {
+            let turn = ChatMessage::user(person);
+            store.append(key, &turn).unwrap();
+            ctx.conversation_histories
+                .lock()
+                .unwrap()
+                .put(key.clone(), vec![turn]);
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let dispatcher = tokio::spawn(run_message_dispatch_loop(
+            rx,
+            AgentRouter::single(ctx.clone()),
+            1,
+        ));
+        let limit = Duration::from_secs(2);
+        let expect_ack = async |acks: &mut tokio::sync::mpsc::UnboundedReceiver<_>, id: u8, key| {
+            let ack = tokio::time::timeout(limit, acks.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                ack,
+                serde_json::json!({
+                    "request_id": format!("{id:032x}"),
+                    "thread_id": "same-group", "recipient": "same-group",
+                    "content": zeroclaw_runtime::i18n::get_required_cli_string(key),
+                })
+            );
+        };
+        tx.send(alice).await.unwrap();
+        expect_ack(&mut acks, 1, "channel-runtime-new-session").await;
+        {
+            let histories = ctx.conversation_histories.lock().unwrap();
+            assert!(!histories.contains(&alice_key));
+            assert_eq!(histories.peek(&bob_key).unwrap()[0].content, "bob");
+        }
+        let alice_history = hydrate_session_transcript(store.as_ref(), &alice_key).unwrap();
+        let bob_history = hydrate_session_transcript(store.as_ref(), &bob_key).unwrap();
+        assert!(alice_history.is_none());
+        assert!(bob_history.is_some());
+        let file_content = std::fs::read_to_string(workspace_file).unwrap();
+        assert_eq!(file_content, "untouched");
+
+        let gated_call = started.notified();
+        tokio::pin!(gated_call);
+        gated_call.as_mut().enable();
+        tx.send(message("alice", 3, "hold this turn"))
+            .await
+            .unwrap();
+        tokio::time::timeout(limit, gated_call).await.unwrap();
+        tx.send(bob).await.unwrap();
+        expect_ack(&mut acks, 2, "channel-runtime-stop-no-task").await;
+        assert_eq!(provider.in_flight.load(Ordering::SeqCst), 1);
+        tx.send(message("alice", 4, "/stop")).await.unwrap();
+        expect_ack(&mut acks, 4, "channel-runtime-stop-sent").await;
+        drop(tx);
+        tokio::time::timeout(limit, dispatcher).await.unwrap().unwrap();
+        assert_eq!(provider.in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.history_calls.load(Ordering::SeqCst), 1);
+        assert!(provider.completed.lock().unwrap().is_empty());
+        assert!(acks.try_recv().is_err());
     }
 
     /// Test context with executable tools. The explicit Full profile keeps the

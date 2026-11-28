@@ -427,7 +427,7 @@ fn valid_request_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn reply_request_id(message: &SendMessage) -> Option<&str> {
+pub(super) fn reply_request_id(message: &SendMessage) -> Option<&str> {
     message
         .in_reply_to
         .as_deref()
