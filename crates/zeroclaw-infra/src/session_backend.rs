@@ -123,6 +123,19 @@ pub trait SessionBackend: Send + Sync {
         Ok(())
     }
 
+    /// Replace only the transcript, atomically. Backends without a native
+    /// atomic rewrite must leave the original untouched.
+    fn rewrite_messages_atomically(
+        &self,
+        _session_key: &str,
+        _messages: &[ChatMessage],
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic transcript rewrite is unavailable",
+        ))
+    }
+
     fn update_last(&self, session_key: &str, message: &ChatMessage) -> std::io::Result<bool> {
         if self.remove_last(session_key)? {
             self.append(session_key, message)?;

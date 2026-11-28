@@ -4096,6 +4096,7 @@ impl Agent {
             draft_reasoning: zeroclaw_config::schema::StreamReasoningMode::Status,
             provider_attempt_allowlist: attempt_allowlist.clone(),
             yield_to_steering: false,
+            caller_recovers_context_overflow: false,
         };
         // E3 never had pattern-based loop detection; default pacing turns it
         // on. Keep the embedder contract (an N-step identical-args tool chain
@@ -4666,6 +4667,7 @@ impl Agent {
             // This wrapper judges and writes steering itself; the loop only
             // stops after a tool round when a message is waiting.
             yield_to_steering: true,
+            caller_recovers_context_overflow: false,
         };
         // The streaming engine never had pattern-based loop detection; default
         // pacing turns it on. Keep the embedder contract until this surface

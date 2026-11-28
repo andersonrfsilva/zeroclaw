@@ -35,6 +35,8 @@ pub struct LoopKnobs {
     /// `SteeringPending` instead of draining, so the message reaches
     /// the model at the next step rather than after the final answer.
     pub yield_to_steering: bool,
+    /// Return provider overflows to callers that compact durable history.
+    pub caller_recovers_context_overflow: bool,
 }
 
 impl Default for LoopKnobs {
@@ -46,6 +48,7 @@ impl Default for LoopKnobs {
             draft_reasoning: StreamReasoningMode::Status,
             provider_attempt_allowlist: None,
             yield_to_steering: false,
+            caller_recovers_context_overflow: false,
         }
     }
 }

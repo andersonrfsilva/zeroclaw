@@ -519,6 +519,14 @@ impl SessionBackend for SessionStore {
         self.rewrite(session_key, messages)
     }
 
+    fn rewrite_messages_atomically(
+        &self,
+        session_key: &str,
+        messages: &[ChatMessage],
+    ) -> std::io::Result<()> {
+        self.rewrite_messages(session_key, messages)
+    }
+
     fn set_session_trim_breadcrumb(&self, session_key: &str, present: bool) -> std::io::Result<()> {
         self.set_trim_breadcrumb(session_key, present)
     }

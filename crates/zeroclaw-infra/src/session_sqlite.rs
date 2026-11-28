@@ -952,6 +952,14 @@ impl SessionBackend for SqliteSessionBackend {
         Ok(())
     }
 
+    fn rewrite_messages_atomically(
+        &self,
+        session_key: &str,
+        messages: &[ChatMessage],
+    ) -> std::io::Result<()> {
+        self.rewrite_messages(session_key, messages)
+    }
+
     /// Replace the transcript and the breadcrumb flag in one transaction, so
     /// the pair can never commit as a partial write: a crash or error
     /// between the two rolls the whole transaction back rather than leaving

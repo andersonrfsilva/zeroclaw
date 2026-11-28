@@ -70,6 +70,16 @@ tokio::task_local! {
     static PROVIDER_ATTEMPT_ALLOWLIST: Option<Arc<HashSet<String>>>;
 }
 
+tokio::task_local! {
+    static PRIMARY_PROVIDER_AND_MODEL_ONLY: ();
+}
+
+/// Keep a no-tools request on the configured primary provider and model,
+/// including any warmup performed while resolving that provider.
+pub async fn scope_primary_provider_and_model<F: Future>(future: F) -> F::Output {
+    PRIMARY_PROVIDER_AND_MODEL_ONLY.scope((), future).await
+}
+
 /// Restrict physical provider attempts for one automatically routed turn.
 /// `None` preserves the existing unrestricted reliability behavior.
 pub async fn scope_provider_attempt_allowlist<F: std::future::Future>(
@@ -2492,7 +2502,9 @@ impl ModelProvider for ReliableModelProvider {
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {
-        for entry in &self.model_providers {
+        let primary_only = PRIMARY_PROVIDER_AND_MODEL_ONLY.try_with(|()| ()).is_ok();
+        let count = if primary_only { 1 } else { self.model_providers.len() };
+        for entry in self.model_providers.iter().take(count) {
             let provider_name = entry.display_name.as_str();
             ::zeroclaw_log::record!(
                 INFO,
@@ -2525,7 +2537,9 @@ impl ModelProvider for ReliableModelProvider {
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
         mark_current_dispatch_composite();
-        let models = self.model_chain(model);
+        let primary_only = PRIMARY_PROVIDER_AND_MODEL_ONLY.try_with(|()| ()).is_ok();
+        let models = if primary_only { vec![model] } else { self.model_chain(model) };
+        let count = if primary_only { 1 } else { self.model_providers.len() };
         let mut failures = FailureEvents::default();
         let mut refusal_seen = None;
         let mut rejected_attempt_usage = None;
@@ -2539,7 +2553,7 @@ impl ModelProvider for ReliableModelProvider {
         // immediately. On non-retryable error, break to next model_provider. On
         // retryable error, sleep with exponential backoff and retry.
         for (model_slot, current_model) in models.iter().enumerate() {
-            for (entry_index, entry) in self.model_providers.iter().enumerate() {
+            for (entry_index, entry) in self.model_providers.iter().take(count).enumerate() {
                 if !Self::provider_allowed_for_turn(entry) {
                     Self::log_provider_policy_skip(entry);
                     continue;
