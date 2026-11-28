@@ -25608,18 +25608,18 @@ api_key = "anthropic-key"
         let usage_replies: Vec<&str> = sent
             .iter()
             .filter(|line| {
-                ["Último prompt enviado:", "Contexto da conversa:", "Histórico atual:"]
+                ["Contexto:"]
                     .iter()
                     .any(|&label| line.split_once(':').is_some_and(|(_, text)| text.starts_with(label)))
             })
             .map(String::as_str)
             .collect();
         assert_eq!(usage_replies.len(), 5, "{sent:?}");
-        assert!(usage_replies[0].starts_with("alice:Último prompt enviado: 84 tokens"));
-        assert!(usage_replies[1].starts_with("bob:Contexto da conversa: vazio"));
-        assert!(usage_replies[2].starts_with("alice:Histórico atual:"));
-        assert!(usage_replies[3].starts_with("alice:Contexto da conversa: vazio"));
-        assert!(usage_replies[4].starts_with("bob:Último prompt enviado: 126 tokens"));
+        assert!(usage_replies[0].starts_with("alice:Contexto: 84 "));
+        assert!(usage_replies[1].starts_with("bob:Contexto: vazio"));
+        assert!(usage_replies[2].starts_with("alice:Contexto: ~"));
+        assert!(usage_replies[3].starts_with("alice:Contexto: vazio"));
+        assert!(usage_replies[4].starts_with("bob:Contexto: 126 "));
         assert_eq!(chat_calls(), 3);
     }
 

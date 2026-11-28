@@ -1,7 +1,5 @@
 mod quota;
 
-use std::fmt::Write;
-
 use zeroclaw_api::agent::TokenCountSource;
 use zeroclaw_config::schema::Config;
 use zeroclaw_runtime::agent::context_usage::PromptUsage;
@@ -99,73 +97,52 @@ fn context_response(
     };
     drop(session);
 
-    let mut reply = match display {
-        Display::Prompt(sample) => return render_prompt(sample),
-        Display::History(0) => "Contexto da conversa: vazio (0 tokens de histórico).\nAinda não há um prompt medido para este contexto.".to_string(),
-        Display::History(tokens) => format!(
-            "Histórico atual: cerca de {tokens} tokens (fonte: estimativa local).\nNão inclui o prompt de sistema montado em tempo de execução, ferramentas nem memória injetada."
-        ),
-        Display::Unavailable => "Histórico atual indisponível; não é possível estimar a ocupação.".to_string(),
-    };
     let limits = resolve_channel_context_limits(
         config,
         &ctx.agent_alias,
         route,
         ctx.context_token_budget,
     );
-    append_limits(
-        &mut reply,
-        limits.configured_model_context_window().map(|tokens| tokens as u64),
-        Some(limits.context_token_budget as u64),
-        None,
-    );
-    reply
+    let budget = Some(limits.context_token_budget as u64);
+    let window = limits.configured_model_context_window().map(|tokens| tokens as u64);
+    match display {
+        Display::Prompt(sample) => render_prompt(sample),
+        Display::History(0) => "Contexto: vazio".to_string(),
+        Display::History(tokens) => context_line(tokens as u64, true, budget, window),
+        Display::Unavailable => "Contexto: indisponível".to_string(),
+    }
 }
 
 fn render_prompt(sample: PromptUsage) -> String {
     let (tokens, source) = sample.input_tokens.expect("a prompt sample has input tokens");
-    let estimated = source != TokenCountSource::Provider;
-    let mut reply = if estimated {
-        format!(
-            "Último prompt enviado: cerca de {tokens} tokens ocupados na entrada (fonte: estimativa local).\nA estimativa conta as mensagens, incluindo o texto de sistema presente nelas, mas não os esquemas de ferramentas nem ajustes do provedor."
-        )
-    } else {
-        format!("Último prompt enviado: {tokens} tokens ocupados na entrada (fonte: provedor).")
-    };
-    append_limits(
-        &mut reply,
-        sample.model_window,
-        sample.trim_budget,
-        (!estimated).then_some(tokens),
-    );
-    reply
+    context_line(tokens, source != TokenCountSource::Provider, sample.trim_budget, sample.model_window)
 }
 
-fn append_limits(
-    reply: &mut String,
-    model_window: Option<u64>,
-    trim_budget: Option<u64>,
-    measured_tokens: Option<u64>,
-) {
-    if let Some(window) = model_window.filter(|&window| window > 0) {
-        let _ = write!(reply, "\nJanela do modelo: {window} tokens");
-        if let Some(tokens) = measured_tokens {
-            let tenths = (u128::from(tokens) * 1_000 + u128::from(window) / 2) / u128::from(window);
-            let _ = write!(
-                reply,
-                " ({},{}% ocupados)",
-                tenths / 10,
-                tenths % 10
-            );
-        }
-        reply.push('.');
+/// One line for WhatsApp: occupied tokens against the compaction budget (or the model window).
+/// `~` marks a local estimate instead of the provider's count.
+fn context_line(tokens: u64, estimated: bool, budget: Option<u64>, window: Option<u64>) -> String {
+    let approx = if estimated { "~" } else { "" };
+    match budget.filter(|&b| b > 0).or(window.filter(|&w| w > 0)) {
+        Some(total) => format!(
+            "Contexto: {approx}{} de {} tokens ({}%)",
+            compact(tokens),
+            compact(total),
+            (u128::from(tokens) * 100 + u128::from(total) / 2) / u128::from(total)
+        ),
+        None => format!("Contexto: {approx}{} tokens", compact(tokens)),
     }
-    match trim_budget {
-        Some(0) => reply.push_str("\nCorte automático de contexto: desativado."),
-        Some(budget) => {
-            let _ = write!(reply, "\nLimite para corte automático: {budget} tokens.");
-        }
-        None => {}
+}
+
+fn compact(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    let (value, unit) = if n < 1_000_000 { (n, "mil") } else { (n / 1_000, "mi") };
+    let tenths = (value + 50) / 100;
+    if tenths % 10 == 0 {
+        format!("{} {unit}", tenths / 10)
+    } else {
+        format!("{},{} {unit}", tenths / 10, tenths % 10)
     }
 }
 
@@ -174,27 +151,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channel_context_usage_renders_provider_and_estimate_without_inventing_windows() {
+    fn channel_context_usage_renders_one_line_against_the_budget() {
         let measured = render_prompt(PromptUsage {
-            input_tokens: Some((42, TokenCountSource::Provider)),
-            trim_budget: Some(80),
-            model_window: Some(100),
+            input_tokens: Some((23_207, TokenCountSource::Provider)),
+            trim_budget: Some(200_000),
+            model_window: Some(500_000),
         });
-        assert!(measured.contains("42 tokens ocupados"));
-        assert!(measured.contains("fonte: provedor"));
-        assert!(measured.contains("100 tokens (42,0% ocupados)"));
-        assert!(measured.contains("Limite para corte automático: 80 tokens"));
+        assert_eq!(measured, "Contexto: 23,2 mil de 200 mil tokens (12%)");
 
         let estimated = render_prompt(PromptUsage {
-            input_tokens: Some((13, TokenCountSource::Estimated)),
+            input_tokens: Some((850, TokenCountSource::Estimated)),
             trim_budget: Some(0),
             model_window: None,
         });
-        assert!(estimated.contains("fonte: estimativa local"));
-        assert!(estimated.contains("esquemas de ferramentas"));
-        assert!(!estimated.contains('%'));
-        assert!(!estimated.contains("Janela do modelo"));
-        assert!(estimated.contains("desativado"));
+        assert_eq!(estimated, "Contexto: ~850 tokens");
+        assert_eq!(context_line(1_200_000, true, None, Some(2_000_000)), "Contexto: ~1,2 mi de 2 mi tokens (60%)");
     }
 
     #[test]

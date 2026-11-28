@@ -131,39 +131,24 @@ async fn fetch(url: &str, token: &str) -> Option<WeeklyQuota> {
 }
 
 fn append_status(reply: &mut String, week: Option<WeeklyQuota>) {
-    reply.push_str("\n\nCota semanal do tenant (compartilhada): ");
+    reply.push_str("\nCota semanal: ");
     let Some(week) = week else {
-        reply.push_str("indisponível.");
+        reply.push_str("indisponível");
         return;
     };
     let used = (week.used_fraction * 1_000.0).round() as u16;
-    let remaining = 1_000 - used;
-    let _ = write!(
-        reply,
-        "{},{}% usados; {},{}% disponíveis.",
-        used / 10,
-        used % 10,
-        remaining / 10,
-        remaining % 10
-    );
+    let _ = write!(reply, "{},{}% usada", used / 10, used % 10);
     if let Some(reset) = week
         .resets_at
         .filter(|&timestamp| timestamp > 0)
         .and_then(DateTime::<Utc>::from_timestamp_millis)
     {
+        // Horário de Brasília (UTC−03:00), o dos grupos atendidos.
         let offset = FixedOffset::west_opt(3 * 3_600).expect("Brasília UTC−03:00 is a valid offset");
-        let local = reset.with_timezone(&offset);
-        let _ = write!(
-            reply,
-            "\nRenovação: {} (Brasília, UTC−03:00).",
-            local.format("%d/%m/%Y às %H:%M")
-        );
+        let _ = write!(reply, " · renova {}", reset.with_timezone(&offset).format("%d/%m às %H:%M"));
     } else if week.waiting_for_first_use {
-        reply.push_str("\nA janela semanal começa no primeiro uso.");
-    } else {
-        reply.push_str("\nData de renovação indisponível.");
+        reply.push_str(" · começa a contar no primeiro uso");
     }
-    reply.push_str("\nFonte: proxy de cota do tenant.");
 }
 
 pub(super) async fn append(reply: &mut String, ctx: &ChannelRuntimeContext) {
@@ -203,12 +188,10 @@ mod tests {
             reply
         };
         let active = render(0.271, Some(1_735_689_600_000));
-        assert!(active.contains("27,1% usados; 72,9% disponíveis"));
-        assert!(active.contains("31/12/2024 às 21:00 (Brasília, UTC−03:00)"));
-        assert!(active.contains("Fonte: proxy de cota do tenant."));
-        assert!(render(0.0, None).contains("começa no primeiro uso"));
-        assert!(render(0.5, None).contains("Data de renovação indisponível"));
-        assert!(render(1.5, None).ends_with("indisponível."));
+        assert_eq!(active, "contexto\nCota semanal: 27,1% usada · renova 31/12 às 21:00");
+        assert!(render(0.0, None).ends_with("0,0% usada · começa a contar no primeiro uso"));
+        assert!(render(0.5, None).ends_with("50,0% usada"));
+        assert!(render(1.5, None).ends_with("Cota semanal: indisponível"));
     }
 
     #[tokio::test]
