@@ -358,23 +358,20 @@ impl PromptSection for IdentitySection {
     }
 }
 
+pub(super) const TASK_COMPLETION: &str = "## Task completion\n\n\
+    Address each requested outcome separately. Deliver what you can verify, even if another part is blocked. \
+    Never invent results. Distinguish not checked, checked but inconclusive, and access denied.\n\
+    If a check fails or returns incomplete evidence, use a different available, authorized check when it can resolve the uncertainty. \
+    Do not repeat an ambiguous action with side effects, bypass a restriction, or retry without a reason. \
+    Stop when verified or when no useful authorized check remains. State what is still missing and why.";
+
 impl PromptSection for ToolHonestySection {
     fn name(&self) -> &str {
         "tool_honesty"
     }
 
-    fn build(&self, ctx: &PromptContext<'_>) -> Result<String> {
-        if ctx.tools.is_empty() {
-            return Ok(String::new());
-        }
-
-        Ok(
-            "## CRITICAL: Tool Honesty\n\n\
-             - NEVER fabricate, invent, or guess tool results. If a tool returns empty results, say \"No results found.\"\n\
-             - If a tool call fails, report the error — never make up data to fill the gap.\n\
-             - When unsure whether a tool call succeeded, ask the user rather than guessing."
-                .into(),
-        )
+    fn build(&self, _ctx: &PromptContext<'_>) -> Result<String> {
+        Ok(TASK_COMPLETION.into())
     }
 }
 
@@ -1019,7 +1016,7 @@ mod tests {
         let prompt = SystemPromptBuilder::with_defaults().build(&ctx).unwrap();
 
         assert!(!prompt.contains("## Tools"));
-        assert!(!prompt.contains("## CRITICAL: Tool Honesty"));
+        assert!(prompt.contains(TASK_COMPLETION));
         assert!(!prompt.contains("## Tool Use Protocol"));
         assert!(!prompt.contains("<tool_call>"));
         assert!(prompt.contains("## Project Context"));
