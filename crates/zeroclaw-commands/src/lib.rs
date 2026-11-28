@@ -28,6 +28,10 @@ pub enum BuiltinCommandId {
     New,
     /// Stop current work where the owning surface supports it.
     Stop,
+    /// Show context-window usage for the current conversation.
+    Usage,
+    /// Summarize older conversation history.
+    Compact,
     /// Show or change the selected model.
     Model,
     /// List configured/known models.
@@ -47,6 +51,8 @@ impl BuiltinCommandId {
             Self::Clear => "clear",
             Self::New => "new",
             Self::Stop => "stop",
+            Self::Usage => "usage",
+            Self::Compact => "compact",
             Self::Model => "model",
             Self::Models => "models",
             Self::Config => "config",
@@ -151,6 +157,24 @@ static BUILTIN_COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         usage: "/stop",
         description_key: "command-stop-description",
+        surfaces: CHANNEL_ONLY,
+        execution: CommandExecution::RuntimeCommand,
+    },
+    CommandSpec {
+        id: BuiltinCommandId::Usage,
+        name: "usage",
+        aliases: &[],
+        usage: "/usage",
+        description_key: "command-usage-description",
+        surfaces: CHANNEL_ONLY,
+        execution: CommandExecution::RuntimeCommand,
+    },
+    CommandSpec {
+        id: BuiltinCommandId::Compact,
+        name: "compact",
+        aliases: &[],
+        usage: "/compact",
+        description_key: "command-compact-description",
         surfaces: CHANNEL_ONLY,
         execution: CommandExecution::RuntimeCommand,
     },

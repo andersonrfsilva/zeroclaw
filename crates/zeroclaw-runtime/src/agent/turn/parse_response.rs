@@ -421,7 +421,8 @@ pub(crate) async fn record_accepted_chat_response(
     // render 0% on a 200_000-token window despite a known 40% floor). The
     // result stays labelled as an estimate and the measured total stays
     // unknown.
-    if let Some(tx) = ctx.event_tx {
+    use crate::agent::context_usage::{self, PromptUsage};
+    if ctx.event_tx.is_some() || context_usage::captures_turn(ctx.turn_id) {
         let cached_input_tokens = usage.and_then(|u| u.cached_input_tokens);
         let estimated_input_tokens = if input_tokens.is_none() {
             let history_estimate = crate::agent::history::estimate_history_tokens(history) as u64;
@@ -430,23 +431,36 @@ pub(crate) async fn record_accepted_chat_response(
         } else {
             None
         };
-        let _ = tx
-            .send(TurnEvent::Usage {
+        let context_token_budget = Some(ctx.context_limits.context_token_budget as u64);
+        let model_context_window = ctx
+            .context_limits
+            .configured_model_context_window()
+            .map(|tokens| tokens as u64);
+        context_usage::record(
+            ctx.turn_id,
+            PromptUsage::new(
                 input_tokens,
-                cached_input_tokens,
-                output_tokens,
-                cost_usd,
-                context_token_budget: Some(ctx.context_limits.context_token_budget as u64),
-                model_context_window: ctx
-                    .context_limits
-                    .configured_model_context_window()
-                    .map(|tokens| tokens as u64),
-                provider_ref: effective_provider.to_string(),
-                model: effective_model.to_string(),
-                accepted: true,
                 estimated_input_tokens,
-            })
-            .await;
+                context_token_budget,
+                model_context_window,
+            ),
+        );
+        if let Some(tx) = ctx.event_tx {
+            let _ = tx
+                .send(TurnEvent::Usage {
+                    input_tokens,
+                    cached_input_tokens,
+                    output_tokens,
+                    cost_usd,
+                    context_token_budget,
+                    model_context_window,
+                    provider_ref: effective_provider.to_string(),
+                    model: effective_model.to_string(),
+                    accepted: true,
+                    estimated_input_tokens,
+                })
+                .await;
+        }
     }
     ::zeroclaw_log::record!(
         INFO,

@@ -381,9 +381,41 @@ pub(crate) async fn finish_after_max_iterations(
             // recorded no cost; through the seam it now fails closed when the turn's
             // budget is exhausted and its token usage is charged like any in-loop
             // call. Metering is a no-op when the turn is unscoped.
-            access
+            let result = access
                 .run_model_query(summary_request, &mut summary_attempts)
-                .await
+                .await;
+            if result.is_ok()
+                && let Some(accepted) = summary_attempts.last_mut().filter(|attempt| attempt.accepted)
+            {
+                if accepted.input_tokens.is_none() {
+                    let estimate = crate::agent::history::estimate_history_tokens(&messages) as u64;
+                    let estimate = estimate.max(accepted.cached_input_tokens.unwrap_or(0));
+                    accepted.estimated_input_tokens = (estimate > 0).then_some(estimate);
+                }
+                if crate::agent::context_usage::captures_turn(turn_id) {
+                    let served_model = if accepted.model.starts_with("hint:") {
+                        selected_model.as_str()
+                    } else {
+                        accepted.model.as_str()
+                    };
+                    let limits =
+                        if accepted.provider_ref == provider_name && served_model == selected_model {
+                            context_limits
+                        } else {
+                            context_limits_for_route(&accepted.provider_ref, served_model)
+                        };
+                    crate::agent::context_usage::record(
+                        turn_id,
+                        crate::agent::context_usage::PromptUsage::new(
+                            accepted.input_tokens,
+                            accepted.estimated_input_tokens,
+                            Some(limits.context_token_budget as u64),
+                            limits.configured_model_context_window().map(|tokens| tokens as u64),
+                        ),
+                    );
+                }
+            }
+            result
         };
         match pacing.step_timeout_secs {
             Some(step_secs) if step_secs > 0 => {
@@ -451,24 +483,6 @@ pub(crate) async fn finish_after_max_iterations(
             ));
         }
         SummaryCall::Done(Ok(resp)) => {
-            // When the provider omitted `input_tokens` on the accepted
-            // summary, carry a display-only estimate of the summary request
-            // so the context meter keeps its numerator after the final-summary
-            // event. Rejected attempts and accounting stay provider-reported.
-            let accepted_estimate = resp
-                .usage
-                .as_ref()
-                .and_then(|u| u.input_tokens)
-                .is_none()
-                .then(|| crate::agent::history::estimate_history_tokens(history) as u64)
-                .filter(|&est| est > 0);
-            if let Some(est) = accepted_estimate {
-                for summary in &mut summary_attempts {
-                    if summary.accepted {
-                        summary.estimated_input_tokens = Some(est);
-                    }
-                }
-            }
             emit_summary_attempt_usage(event_tx, &summary_attempts).await;
             resp
         }
