@@ -361,7 +361,9 @@ impl PromptSection for IdentitySection {
 pub(super) const TASK_COMPLETION: &str = "## Task completion\n\n\
     Address each requested outcome separately. Deliver what you can verify, even if another part is blocked. \
     Never invent results. Distinguish not checked, checked but inconclusive, and access denied.\n\
-    If a check fails or returns incomplete evidence, use a different available, authorized check when it can resolve the uncertainty. \
+    Do not infer a product or procedure from generic terms such as ID, code, or panel. Use the request's context to choose what applies. \
+    If a skill or path is unavailable, inspect the workspace documentation and help for tools already available before concluding the task is blocked. \
+    A blocked path is not evidence about the target. If a check fails or returns incomplete evidence, use a different available, authorized check when it can resolve the uncertainty. \
     Do not repeat an ambiguous action with side effects, bypass a restriction, or retry without a reason. \
     Stop when verified or when no useful authorized check remains. State what is still missing and why.";
 
