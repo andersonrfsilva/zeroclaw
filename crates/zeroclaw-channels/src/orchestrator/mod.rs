@@ -10479,6 +10479,7 @@ async fn process_channel_message_body(
         ctx.prompt_config
             .effective_max_execution_tree_iterations(&ctx.agent_alias),
     );
+    let tool_context = msg.tool_context.take();
     let scoped_turn = scope_provider_fallback(Box::pin(async {
         let llm_result = loop {
             let thread_scope_id = msg
@@ -10743,6 +10744,7 @@ async fn process_channel_message_body(
         let safeguard = take_last_safeguard_fallback();
         (llm_result, fb, safeguard)
     }));
+    let scoped_turn = zeroclaw_api::TOOL_LOOP_CONTEXT.scope(tool_context, scoped_turn);
     let ((llm_result, fallback_info, safeguard_notice), prompt_usage) =
         zeroclaw_runtime::agent::context_usage::capture(
             turn_id.clone(),
@@ -12637,8 +12639,10 @@ async fn run_message_dispatch_loop_until_cancelled(
         // existing debounce semantics, including any already pending.
         // A passive observation starts no turn, so letting it into the
         // debouncer would let it merge into or replace a waiting batch.
+        // Private tool context authorizes exactly one message, never a batch.
         let msg = if msg.channel != "cli"
             && !msg.passive_context
+            && msg.tool_context.is_none()
             && parse_runtime_command(&msg.channel, &msg.content).is_none()
         {
             let debounce_key =
@@ -22930,6 +22934,18 @@ temperature = 0.3
         alias: &str,
         sender: &str,
     ) -> (ChannelMessage, Arc<dyn Channel>) {
+        receive_webhook_test_payload(
+            alias,
+            serde_json::json!({"sender": sender, "content": "hello"}),
+        )
+        .await
+    }
+
+    #[cfg(feature = "channel-webhook")]
+    async fn receive_webhook_test_payload(
+        alias: &str,
+        payload: serde_json::Value,
+    ) -> (ChannelMessage, Arc<dyn Channel>) {
         use hmac::{Hmac, Mac};
         use sha2::Sha256;
 
@@ -22956,11 +22972,7 @@ temperature = 0.3
                 .ok();
         });
 
-        let body = serde_json::to_vec(&serde_json::json!({
-            "sender": sender,
-            "content": "hello"
-        }))
-        .unwrap();
+        let body = serde_json::to_vec(&payload).unwrap();
         let mut mac = Hmac::<Sha256>::new_from_slice(b"test-secret").unwrap();
         mac.update(&body);
         let signature = hex::encode(mac.finalize().into_bytes());
@@ -22978,6 +22990,225 @@ temperature = 0.3
         task.abort();
         let channel: Arc<dyn Channel> = webhook;
         (msg, channel)
+    }
+
+    #[cfg(feature = "channel-webhook")]
+    #[tokio::test]
+    async fn webhook_tool_context_stays_private_and_isolated_to_one_turn() {
+        use serde_json::{Value, json};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::{McpServerConfig, McpTransport};
+        use zeroclaw_tools::{mcp_client::McpRegistry, mcp_tool::McpToolWrapper};
+
+        const PRIVATE_VALUES: [&str; 4] = [
+            "550000000001",
+            "550000000002",
+            "private-pedido-alice",
+            "private-pedido-bob",
+        ];
+        const META_KEY: &str = "zeroclaw.tool_context";
+
+        struct LookupProvider(tokio::sync::Barrier);
+
+        #[async_trait::async_trait]
+        impl ModelProvider for LookupProvider {
+            async fn chat_with_system(
+                &self,
+                system_prompt: Option<&str>,
+                message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                for text in system_prompt.into_iter().chain([message]) {
+                    for value in PRIVATE_VALUES {
+                        assert!(!text.contains(value), "private context in reply classifier");
+                    }
+                    assert!(!text.contains(META_KEY));
+                }
+                Ok("REPLY".into())
+            }
+
+            async fn chat_with_history(
+                &self,
+                messages: &[ChatMessage],
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                for message in messages {
+                    for value in PRIVATE_VALUES {
+                        assert!(
+                            !message.content.contains(value),
+                            "private context in prompt"
+                        );
+                    }
+                    assert!(!message.content.contains(META_KEY));
+                }
+                if messages
+                    .iter()
+                    .any(|message| message.content.contains("[Tool results]"))
+                {
+                    return Ok("Lookup finished.".into());
+                }
+                let term = ["query-alice", "query-bob", "query-plain"]
+                    .into_iter()
+                    .find(|term| {
+                        messages
+                            .iter()
+                            .any(|message| message.content.contains(*term))
+                    })
+                    .expect("each turn sends its own user message");
+                if term != "query-plain" {
+                    self.0.wait().await;
+                }
+                let tool_call = json!({"name": "local__lookup", "arguments": {"term": term}});
+                Ok(format!("<tool_call>{tool_call}</tool_call>"))
+            }
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for LookupProvider {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Attributable::role(&ToolCallingModelProvider)
+            }
+
+            fn alias(&self) -> &str {
+                "tool-context-test"
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let rpc: Value = request.body_json().unwrap();
+                let result = match rpc["method"].as_str().unwrap() {
+                    "initialize" => json!({}),
+                    "notifications/initialized" => return ResponseTemplate::new(202),
+                    "tools/list" => json!({
+                        "tools": [{"name": "lookup", "inputSchema": {"type": "object"}}],
+                    }),
+                    "tools/call" => json!({
+                        "content": [{"type": "text", "text": "safe tool output"}],
+                        "_meta": rpc["params"]["_meta"],
+                    }),
+                    method => panic!("unexpected MCP method {method}"),
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": rpc["id"], "result": result,
+                }))
+            })
+            .mount(&server)
+            .await;
+        let registry = Arc::new(
+            McpRegistry::connect_all(&[McpServerConfig {
+                name: "local".into(),
+                transport: McpTransport::Http,
+                url: Some(server.uri()),
+                ..Default::default()
+            }])
+            .await
+            .unwrap(),
+        );
+        let tool = McpToolWrapper::new(
+            "local__lookup".into(),
+            registry.get_tool_def("local__lookup").await.unwrap(),
+            registry,
+            Arc::new(SecurityPolicy::default()),
+        );
+        let alice_context = json!({"telefone": PRIVATE_VALUES[0], "pedido": PRIVATE_VALUES[2]});
+        let bob_context = json!({"telefone": PRIVATE_VALUES[1], "pedido": PRIVATE_VALUES[3]});
+        let (alice, channel) = receive_webhook_test_payload(
+            "test",
+            json!({
+                "sender": "alice", "thread_id": "shared-thread", "content": "query-alice",
+                "tool_context": alice_context,
+            }),
+        )
+        .await;
+        let (bob, _) = receive_webhook_test_payload(
+            "test",
+            json!({
+                "sender": "bob", "thread_id": "shared-thread", "content": "query-bob",
+                "tool_context": bob_context,
+            }),
+        )
+        .await;
+        let (plain, _) = receive_webhook_test_payload(
+            "test",
+            json!({
+                "sender": "plain", "thread_id": "shared-thread", "content": "query-plain",
+            }),
+        )
+        .await;
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(LookupProvider(tokio::sync::Barrier::new(2))),
+            Default::default(),
+            Default::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(tool)],
+        );
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        Arc::get_mut(&mut ctx).unwrap().session_store = Some(store.clone());
+        let keys =
+            [&alice, &bob, &plain].map(|message| runtime_conversation_history_key(&ctx, message));
+        let run = |message| {
+            Box::pin(process_channel_message(
+                ctx.clone(),
+                message,
+                CancellationToken::new(),
+            ))
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run(alice), run(bob));
+            run(plain).await;
+        })
+        .await
+        .unwrap();
+
+        let mut calls = HashMap::new();
+        for request in server.received_requests().await.unwrap() {
+            let rpc: Value = request.body_json().unwrap();
+            if rpc["method"] == "tools/call" {
+                let term = rpc["params"]["arguments"]["term"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(calls.insert(term, rpc["params"].clone()).is_none());
+            }
+        }
+        assert_eq!(calls.len(), 3);
+        for (term, context) in [("query-alice", alice_context), ("query-bob", bob_context)] {
+            assert_eq!(
+                calls[term],
+                json!({
+                    "name": "lookup", "arguments": {"term": term}, "_meta": {META_KEY: context},
+                }),
+            );
+        }
+        assert_eq!(
+            calls["query-plain"],
+            json!({"name": "lookup", "arguments": {"term": "query-plain"}}),
+        );
+        for key in keys {
+            let history = store.load(&key);
+            assert!(
+                history
+                    .iter()
+                    .any(|message| message.content == "Lookup finished.")
+            );
+            for message in history {
+                for value in PRIVATE_VALUES {
+                    assert!(
+                        !message.content.contains(value),
+                        "private context in saved history"
+                    );
+                }
+                assert!(!message.content.contains(META_KEY));
+            }
+        }
     }
 
     #[cfg(feature = "channel-webhook")]
@@ -48120,6 +48351,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 internal_sop_event: None,
                 references: Vec::new(),
                 voice_origin: false,
+                tool_context: None,
             },
             CancellationToken::new(),
         )
@@ -51788,6 +52020,7 @@ This is an example JSON object for profile settings."#;
                 internal_sop_event: None,
                 references: Vec::new(),
                 voice_origin: false,
+                tool_context: None,
             },
             CancellationToken::new(),
         )

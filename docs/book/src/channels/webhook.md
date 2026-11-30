@@ -27,6 +27,9 @@ Request body (JSON):
 - `sender`: required, used as the message's sender identity.
 - `content`: required, the user message handed to the agent. Empty content returns `400`.
 - `thread_id`: optional. If set, the agent's reply targets the same thread; otherwise replies target `sender`.
+- `tool_context`: optional object with up to eight unique keys matching `^[a-z_]{1,32}$` and string values of up to 256 UTF-8 bytes. Invalid values return `400`.
+
+`tool_context` goes to configured MCP servers as `params._meta["zeroclaw.tool_context"]` on `tools/call` for that message and its delegations. It is not part of the prompt, tool arguments, or history. Messages with this field bypass debouncing so they cannot be merged into another message. Only trusted webhook producers should hold the signing secret.
 
 Success returns `200 OK`. Malformed JSON or empty `content` returns `400`. Backpressure (channel queue full) returns `503`.
 

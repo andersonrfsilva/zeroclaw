@@ -3,8 +3,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use portable_atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use zeroclaw_api::ToolCallContext;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 
 const DEFAULT_MAX_RETRIES: u32 = 3;
@@ -35,6 +37,45 @@ struct IncomingWebhook {
     #[serde(default)]
     thread_id: Option<String>,
     request_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_tool_context")]
+    tool_context: Option<ToolCallContext>,
+}
+
+fn deserialize_tool_context<'de, D>(deserializer: D) -> Result<Option<ToolCallContext>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ContextVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ContextVisitor {
+        type Value = Option<ToolCallContext>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object containing up to eight tool-context strings")
+        }
+
+        fn visit_map<A>(self, mut input: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            use serde::de::Error;
+
+            let mut entries = BTreeMap::new();
+            while let Some((key, value)) = input.next_entry::<String, String>()? {
+                if entries.len() == 8
+                    || !(1..=32).contains(&key.len())
+                    || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    || value.len() > 256
+                    || entries.insert(key, value).is_some()
+                {
+                    return Err(A::Error::custom("invalid tool_context"));
+                }
+            }
+            Ok(Some(ToolCallContext(Arc::new(entries))))
+        }
+    }
+
+    deserializer.deserialize_map(ContextVisitor)
 }
 
 /// Outgoing webhook payload format.
@@ -357,12 +398,11 @@ async fn handle_webhook(
 
     let payload: IncomingWebhook = match serde_json::from_slice(&body) {
         Ok(p) => p,
-        Err(e) => {
+        Err(_) => {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                 "invalid JSON payload"
             );
             return StatusCode::BAD_REQUEST;
@@ -410,6 +450,7 @@ async fn handle_webhook(
         interruption_scope_id: None,
         attachments: vec![],
         subject: None,
+        tool_context: payload.tool_context,
 
         ..Default::default()
     };
@@ -1014,6 +1055,36 @@ mod tests {
             .unwrap()
             .status()
             .as_u16()
+    }
+
+    #[tokio::test]
+    async fn webhook_rejects_invalid_tool_context() {
+        use serde_json::json;
+
+        let (port, mut rx, listener) = spawn_webhook(make_channel_with_secret()).await;
+        for context in [
+            json!(null),
+            json!(["not an object"]),
+            json!({"telefone": 10}),
+            json!({"": "empty key"}),
+            json!({"Tone": "bad key"}),
+            json!({"a1": "bad key"}),
+            json!({("a".repeat(33)): "key too long"}),
+            json!({"key": format!("{}a", "é".repeat(128))}),
+            json!({"a":"", "b":"", "c":"", "d":"", "e":"", "f":"", "g":"", "h":"", "i":""}),
+        ] {
+            let body = json!({"sender": "test", "content": "hello", "tool_context": context});
+            assert_eq!(post_signed(port, "mysecret", &body).await, 400);
+        }
+        assert!(rx.try_recv().is_err());
+
+        let context = json!({("a".repeat(32)): "é".repeat(128)});
+        let body = json!({"sender": "test", "content": "hello", "tool_context": context});
+        assert_eq!(post_signed(port, "mysecret", &body).await, 200);
+        let message = rx.recv().await.unwrap();
+        assert!(!format!("{message:?}").contains('é'));
+        assert_eq!(json!(*message.tool_context.unwrap().0), context);
+        listener.abort();
     }
 
     #[tokio::test]

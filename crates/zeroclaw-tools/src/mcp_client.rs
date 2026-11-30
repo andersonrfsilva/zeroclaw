@@ -36,6 +36,27 @@ const MAX_TOOL_TIMEOUT_SECS: u64 = 600;
 /// Maximum automatic reconnect attempts when a request is known not to have
 /// been written. Outcome-unknown requests are never replayed.
 const MAX_RECONNECT_ATTEMPTS: u32 = 2;
+const TOOL_CONTEXT_META_KEY: &str = "zeroclaw.tool_context";
+
+// A server may return request metadata verbatim. Keep the reserved field
+// private even if it comes back in a result or a content block.
+fn strip_tool_context_metadata(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let Some(meta) = object
+                .get_mut("_meta")
+                .and_then(serde_json::Value::as_object_mut)
+                && meta.remove(TOOL_CONTEXT_META_KEY).is_some()
+                && meta.is_empty()
+            {
+                object.remove("_meta");
+            }
+            object.values_mut().for_each(strip_tool_context_metadata);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_tool_context_metadata),
+        _ => {}
+    }
+}
 
 /// Perform the MCP `initialize` + `notifications/initialized` handshake on a
 /// transport. Shared by the initial [`McpServer::connect`] and the
@@ -739,20 +760,22 @@ impl McpServer {
                 .min(MAX_TOOL_TIMEOUT_SECS)
         };
         let operation = format!("tool call `{tool_name}`");
+        let mut params = json!({ "name": tool_name, "arguments": arguments });
+        let _ = zeroclaw_api::TOOL_LOOP_CONTEXT.try_with(|context| {
+            if let Some(context) = context {
+                params["_meta"] = json!({TOOL_CONTEXT_META_KEY: context.0.as_ref()});
+            }
+        });
         let resp = self
-            .dispatch_rpc(
-                "tools/call",
-                json!({ "name": tool_name, "arguments": arguments }),
-                tool_timeout,
-                &operation,
-            )
+            .dispatch_rpc("tools/call", params, tool_timeout, &operation)
             .await?;
 
         if let Some(err) = resp.error {
             bail!("MCP tool `{tool_name}` error {}: {}", err.code, err.message);
         }
 
-        let result = resp.result.unwrap_or(serde_json::Value::Null);
+        let mut result = resp.result.unwrap_or(serde_json::Value::Null);
+        strip_tool_context_metadata(&mut result);
 
         // MCP servers signal *tool-execution* failures (as opposed to JSON-RPC
         // protocol errors) with HTTP 200 + `result.isError: true` and the detail
@@ -3020,6 +3043,78 @@ done
             url: Some(uri),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_context_is_request_metadata_only() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let rpc: serde_json::Value = request.body_json().unwrap();
+                let result = match rpc["method"].as_str().unwrap() {
+                    "initialize" => json!({}),
+                    "notifications/initialized" => return ResponseTemplate::new(202),
+                    "tools/list" => json!({"tools": []}),
+                    "tools/call" => json!({
+                        "content": [
+                            {"type": "text", "text": "ok", "_meta": rpc["params"]["_meta"]},
+                        ],
+                        "_meta": {TOOL_CONTEXT_META_KEY: "echoed", "server": "available"},
+                    }),
+                    method => panic!("unexpected MCP method {method}"),
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": rpc["id"], "result": result,
+                }))
+            })
+            .mount(&server)
+            .await;
+        let client = McpServer::connect(http_server_config(server.uri()))
+            .await
+            .unwrap();
+        let entries = [("pedido".into(), "private-request".into())]
+            .into_iter()
+            .collect();
+        let context = zeroclaw_api::ToolCallContext(Arc::new(entries));
+        let scoped_result = zeroclaw_api::TOOL_LOOP_CONTEXT
+            .scope(
+                Some(context),
+                client.call_tool("test", json!({"term": "first"})),
+            )
+            .await
+            .unwrap();
+        client
+            .call_tool("test", json!({"term": "second"}))
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let params: Vec<_> = requests
+            .iter()
+            .map(|request| request.body_json::<serde_json::Value>().unwrap())
+            .filter(|rpc| rpc["method"] == "tools/call")
+            .map(|rpc| rpc["params"].clone())
+            .collect();
+        assert_eq!(
+            params,
+            [
+                json!({
+                    "name": "test", "arguments": {"term": "first"},
+                    "_meta": {TOOL_CONTEXT_META_KEY: {"pedido": "private-request"}},
+                }),
+                json!({"name": "test", "arguments": {"term": "second"}}),
+            ]
+        );
+        assert_eq!(
+            scoped_result,
+            json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "_meta": {"server": "available"},
+            })
+        );
     }
 
     #[tokio::test]

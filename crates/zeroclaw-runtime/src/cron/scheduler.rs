@@ -1164,7 +1164,9 @@ async fn run_agent_job(
     };
     let run_result = match job.session_target {
         SessionTarget::Main | SessionTarget::Isolated => {
-            Box::pin(
+            // A manual cron job can run inline as a tool, but it starts an
+            // independent turn and must not inherit the caller's metadata.
+            let turn: futures_util::future::BoxFuture<'_, Result<String>> = Box::pin(
                 crate::agent::run(
                     config.clone(),
                     agent_alias,
@@ -1182,8 +1184,8 @@ async fn run_agent_job(
                     run_overrides,
                 )
                 .instrument(subagent_span),
-            )
-            .await
+            );
+            zeroclaw_api::TOOL_LOOP_CONTEXT.scope(None, turn).await
         }
     };
 
