@@ -26,7 +26,7 @@ use zeroclaw_log::Instrument;
 const MIN_POLL_SECONDS: u64 = 5;
 const SHELL_JOB_TIMEOUT_SECS: u64 = 120;
 const SCHEDULER_COMPONENT: &str = "scheduler";
-const CRON_AGENT_DEFAULT_EXCLUDED_TOOLS: &[&str] = &[
+pub(crate) const CRON_AGENT_DEFAULT_EXCLUDED_TOOLS: &[&str] = &[
     "cron_add",
     "cron_update",
     "cron_remove",
