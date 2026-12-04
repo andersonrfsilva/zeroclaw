@@ -800,9 +800,12 @@ async fn execute_job_now_with_runtime(
     .await
 }
 
+/// Gluon: scheduler mutation tools are excluded from every agent cron run, even
+/// with an explicit `allowed_tools`, so a scheduled task can never create, edit,
+/// trigger or remove tasks, whoever created it.
 fn cron_agent_run_policy(base: &SecurityPolicy, job: &CronJob) -> SecurityPolicy {
     let mut policy = base.clone();
-    if !matches!(job.job_type, JobType::Agent) || job.allowed_tools.is_some() {
+    if !matches!(job.job_type, JobType::Agent) {
         return policy;
     }
 
@@ -2014,18 +2017,21 @@ mod tests {
     }
 
     #[test]
-    fn cron_agent_run_policy_respects_explicit_allowed_tools() {
+    fn cron_agent_run_policy_excludes_scheduler_tools_even_when_allowlisted() {
         let security = SecurityPolicy::default();
         let mut job = test_job("");
         job.job_type = JobType::Agent;
-        job.allowed_tools = Some(vec!["cron_add".into()]);
+        job.allowed_tools = Some(vec!["cron_add".into(), "cron_run".into(), "http_request".into()]);
 
         let policy = cron_agent_run_policy(&security, &job);
 
-        assert!(
-            policy.is_tool_allowed("cron_add"),
-            "explicit cron job allowed_tools should remain the override for intentional scheduler automation"
-        );
+        for tool in CRON_AGENT_DEFAULT_EXCLUDED_TOOLS {
+            assert!(
+                !policy.is_tool_allowed(tool),
+                "{tool} must stay excluded even when the job allowlists it"
+            );
+        }
+        assert!(policy.is_tool_allowed("http_request"));
     }
 
     #[test]
