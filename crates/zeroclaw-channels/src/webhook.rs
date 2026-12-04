@@ -739,6 +739,31 @@ impl Channel for WebhookChannel {
     async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Gluon: a reaction becomes a progress signal on the router's `/andamento`,
+    /// a sibling of the `/callback` send URL and authenticated the same way. The
+    /// router owns the mention ids and decides which emojis it accepts.
+    async fn add_reaction(&self, _channel_id: &str, _message_id: &str, emoji: &str) -> Result<()> {
+        let Some(url) = self
+            .send_url
+            .as_deref()
+            .and_then(|url| url.strip_suffix("/callback"))
+        else {
+            return Ok(());
+        };
+        let client = CALLBACK_CLIENT
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let mut request = client
+            .post(format!("{url}/andamento"))
+            .timeout(Duration::from_secs(3))
+            .json(&serde_json::json!({ "emoji": emoji }));
+        if let Some(auth) = &self.auth_header {
+            request = request.header("Authorization", auth);
+        }
+        request.send().await?.error_for_status()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1193,6 +1218,30 @@ mod tests {
         assert!(!format!("{message:?}").contains('é'));
         assert_eq!(json!(*message.tool_context.unwrap().0), context);
         listener.abort();
+    }
+
+    #[tokio::test]
+    async fn add_reaction_posts_progress_next_to_the_callback() {
+        use serde_json::json;
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        let mut channel = make_channel();
+        channel.send_url = Some(format!("{}/callback", mock.uri()));
+        channel.auth_header = Some("Bearer route-credential".into());
+        Mock::given(method("POST"))
+            .and(path("/andamento"))
+            .and(header("Authorization", "Bearer route-credential"))
+            .and(body_json(json!({"emoji": "👥"})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        channel.add_reaction("financas", "", "👥").await.unwrap();
+
+        channel.send_url = Some(format!("{}/other", mock.uri()));
+        channel.add_reaction("financas", "", "👥").await.unwrap();
     }
 
     #[tokio::test]

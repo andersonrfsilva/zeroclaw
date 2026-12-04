@@ -19,6 +19,10 @@ use zeroclaw_api::hook::ToolCallHookContext;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_tool_call_parser::{ParsedToolCall, canonicalize_json_for_tool_signature};
 
+/// Gluon: progress reaction for a webhook turn that starts a subagent; the
+/// zap-router accepts only this emoji on `/andamento`.
+const SUBAGENT_REACTION: &str = "👥";
+
 pub(crate) struct PreparedToolCalls {
     pub(crate) ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
     pub(crate) executable_indices: Vec<usize>,
@@ -228,6 +232,15 @@ pub(crate) async fn prepare_tool_calls(
                 .map(zeroclaw_api::attribution::Attributable::alias),
             ctx.channel_reply_target,
         );
+
+        // Gluon: the WhatsApp router swaps the mention's ⏳ for 👥 while subagents run.
+        // Best effort: a lost signal only leaves ⏳ in place.
+        if tool_name == "spawn_subagent"
+            && ctx.channel_name == "webhook"
+            && let (Some(channel), Some(target)) = (ctx.channel, ctx.channel_reply_target)
+        {
+            let _ = channel.add_reaction(target, "", SUBAGENT_REACTION).await;
+        }
 
         crate::agent::set_runtime_approved_arg(&tool_name, &mut tool_args, false);
 
