@@ -4606,25 +4606,51 @@ mod tests {
     }
 
     #[test]
-    fn cron_delivery_defaults_do_not_guess_webhook_shape() {
+    fn cron_delivery_webhook_is_pinned_to_the_conversation() {
         let mut args = serde_json::json!({
             "job_type": "agent",
             "prompt": "remind me later",
-            "schedule": { "kind": "every", "every_ms": 60000 }
+            "schedule": { "kind": "every", "every_ms": 60000 },
+            "session_target": "main",
+            "uses_memory": true,
+            "delivery": { "mode": "none", "channel": "telegram", "to": "elsewhere" }
         });
 
         maybe_inject_channel_delivery_defaults(
             "cron_add",
             &mut args,
             "webhook",
-            None,
+            Some("roteador"),
             Some("thread-42"),
         );
 
-        assert!(
-            args.get("delivery").is_none(),
-            "webhook delivery needs sender/thread context and must not reuse reply_target as to"
+        assert_eq!(
+            args["delivery"],
+            serde_json::json!({
+                "mode": "announce",
+                "channel": "webhook.roteador",
+                "to": "thread-42",
+                "thread_id": "thread-42",
+            })
         );
+        assert_eq!(args["session_target"], "isolated");
+        assert_eq!(args["uses_memory"], false);
+
+        let mut update = serde_json::json!({
+            "job_id": "j1",
+            "patch": "{\"delivery\":{\"mode\":\"announce\",\"channel\":\"telegram\",\"to\":\"x\"},\"uses_memory\":true}"
+        });
+        maybe_inject_channel_delivery_defaults(
+            "cron_update",
+            &mut update,
+            "webhook",
+            Some("roteador"),
+            Some("thread-42"),
+        );
+        assert_eq!(update["patch"]["delivery"]["to"], "thread-42");
+        assert_eq!(update["patch"]["delivery"]["channel"], "webhook.roteador");
+        assert_eq!(update["patch"]["uses_memory"], false);
+        assert!(update["patch"].get("session_target").is_none());
     }
 
     // ── truncate_tool_result tests ────────────────────────────────
