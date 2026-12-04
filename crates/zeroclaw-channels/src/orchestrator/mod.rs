@@ -8243,6 +8243,17 @@ impl Channel for ApprovalTypingChannel {
             .discard_draft_turn(recipient, message_id, text)
             .await
     }
+
+    // Gluon: tool dispatch signals progress (a subagent starting) as a reaction
+    // through this wrapper; the trait default would silently drop it.
+    async fn add_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> anyhow::Result<()> {
+        self.inner.add_reaction(channel_id, message_id, emoji).await
+    }
 }
 
 /// Run the modifying `on_message_received` hook and return the message the
@@ -37525,6 +37536,38 @@ BTC is currently around $65,000 based on latest tool output."#
             vec!["cancelled".to_string()],
             "discard_draft_turn must reach the wrapped channel"
         );
+    }
+
+    #[tokio::test]
+    async fn approval_typing_channel_forwards_progress_reaction() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/andamento"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let channel: Arc<dyn Channel> = Arc::new(crate::webhook::WebhookChannel::new(
+            "roteador".into(),
+            8080,
+            Some("/webhook".into()),
+            Some(format!("{}/callback", mock.uri())),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let typing = Arc::new(ScopedTypingController::new(
+            Arc::clone(&channel),
+            "chat".to_string(),
+        ));
+        let wrapped = ApprovalTypingChannel::new(Arc::clone(&channel), typing);
+        wrapped.add_reaction("financas", "", "👥").await.unwrap();
     }
 
     #[tokio::test]
