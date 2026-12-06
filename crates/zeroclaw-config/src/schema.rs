@@ -15957,6 +15957,9 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub webhook: HashMap<String, WebhookConfig>,
+    /// Stable namespace for managed webhook history and autosave.
+    #[serde(default, deserialize_with = "deserialize_webhook_history_namespace", skip_serializing_if = "Option::is_none")]
+    pub webhook_history_namespace: Option<String>,
     /// iMessage channel instances (`[channels.imessage.<alias>]`, macOS only).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -16527,6 +16530,17 @@ fn default_channel_max_concurrent_per_channel() -> usize {
     4
 }
 
+fn deserialize_webhook_history_namespace<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    if value.as_deref().is_some_and(|v| !matches!(v, "roteador" | "chatwoot" | "composite")) {
+        return Err(serde::de::Error::custom("invalid webhook history namespace"));
+    }
+    Ok(value)
+}
+
 fn default_session_backend() -> String {
     "sqlite".into()
 }
@@ -16540,6 +16554,7 @@ impl Default for ChannelsConfig {
             slack: HashMap::new(),
             mattermost: HashMap::new(),
             webhook: HashMap::new(),
+            webhook_history_namespace: None,
             imessage: HashMap::new(),
             matrix: HashMap::new(),
             signal: HashMap::new(),
@@ -33801,6 +33816,8 @@ auto_save = true
                         interrupt_on_new_message: false,
                         mention_only: false,
                         per_user_session: true,
+                        allowed_chats: vec![],
+                        commands_enabled: true,
                         passive_group_context: false,
                         ack_reactions: None,
                         proxy_url: None,
@@ -33814,6 +33831,7 @@ auto_save = true
                 slack: HashMap::new(),
                 mattermost: HashMap::new(),
                 webhook: HashMap::new(),
+                webhook_history_namespace: None,
                 imessage: HashMap::new(),
                 matrix: HashMap::new(),
                 signal: HashMap::new(),
@@ -35840,6 +35858,8 @@ default_temperature = 0.7
             interrupt_on_new_message: true,
             mention_only: false,
             per_user_session: true,
+            allowed_chats: vec![],
+            commands_enabled: true,
             passive_group_context: false,
             ack_reactions: None,
             proxy_url: None,
@@ -36193,6 +36213,15 @@ allowed_users = ["@u:matrix.org"]
     }
 
     #[test]
+    async fn webhook_history_namespace_rejects_unknown_values() {
+        for value in ["roteador", "chatwoot", "composite"] {
+            let config: ChannelsConfig = toml::from_str(&format!("webhook_history_namespace = \"{value}\"")).unwrap();
+            assert_eq!(config.webhook_history_namespace.as_deref(), Some(value));
+        }
+        assert!(toml::from_str::<ChannelsConfig>("webhook_history_namespace = \"unknown\"").is_err());
+    }
+
+    #[test]
     async fn channels_with_imessage_and_matrix() {
         let c = ChannelsConfig {
             cli: true,
@@ -36201,6 +36230,7 @@ allowed_users = ["@u:matrix.org"]
             slack: HashMap::new(),
             mattermost: HashMap::new(),
             webhook: HashMap::new(),
+            webhook_history_namespace: None,
             imessage: HashMap::from([(
                 "default".to_string(),
                 IMessageConfig {
@@ -36826,6 +36856,7 @@ allowed_numbers = ["+1", "+2"]
             slack: HashMap::new(),
             mattermost: HashMap::new(),
             webhook: HashMap::new(),
+            webhook_history_namespace: None,
             imessage: HashMap::new(),
             matrix: HashMap::new(),
             signal: HashMap::new(),
@@ -42604,6 +42635,8 @@ high_entropy_tokens = false
                 interrupt_on_new_message: false,
                 mention_only: false,
                 per_user_session: true,
+                allowed_chats: vec![],
+                commands_enabled: true,
                 passive_group_context: false,
                 ack_reactions: None,
                 proxy_url: None,

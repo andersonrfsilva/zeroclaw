@@ -1796,6 +1796,30 @@ pub fn conversation_history_key(msg: &zeroclaw_api::channel::ChannelMessage) -> 
     conversation_history_key_in_scope(msg, &channel_scope(msg))
 }
 
+fn webhook_legacy_scope(ctx: &ChannelRuntimeContext, msg: &zeroclaw_api::channel::ChannelMessage) -> bool {
+    if msg.channel != "webhook" {
+        return false;
+    }
+    match ctx.prompt_config.channels.webhook_history_namespace.as_deref() {
+        Some("composite") => false,
+        Some(owner) => msg.channel_alias.as_deref() == Some(owner),
+        None => ctx.channels_by_name.contains_key("webhook"),
+    }
+}
+
+fn webhook_history_collision(ctx: &ChannelRuntimeContext, msg: &zeroclaw_api::channel::ChannelMessage) -> bool {
+    let Some(owner) = ctx.prompt_config.channels.webhook_history_namespace.as_deref() else {
+        return false;
+    };
+    if owner == "composite" || msg.channel != "webhook" || msg.channel_alias.as_deref() != Some(owner) {
+        return false;
+    }
+    let other = if owner == "roteador" { "chatwoot" } else { "roteador" };
+    let prefix = format!("webhook_{}_", sanitize_session_key(other));
+    conversation_history_key_in_scope(msg, "webhook").starts_with(&prefix)
+        || conversation_memory_key_in_scope(msg, "webhook").starts_with(&prefix)
+}
+
 /// Resolve the history namespace from the live channel registry.
 ///
 /// Webhook inbound messages always retain their configured alias for owner
@@ -1806,7 +1830,7 @@ fn runtime_conversation_history_key(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> String {
-    if msg.channel == "webhook" && ctx.channels_by_name.contains_key("webhook") {
+    if webhook_legacy_scope(ctx, msg) {
         conversation_history_key_in_scope(msg, &msg.channel)
     } else {
         conversation_history_key(msg)
@@ -1822,10 +1846,7 @@ fn runtime_conversation_memory_key(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> String {
-    if msg.channel == "webhook"
-        && msg.channel_alias.is_some()
-        && !ctx.channels_by_name.contains_key("webhook")
-    {
+    if msg.channel == "webhook" && msg.channel_alias.is_some() && !webhook_legacy_scope(ctx, msg) {
         conversation_memory_key_in_scope(msg, &channel_scope(msg))
     } else {
         conversation_memory_key(msg)
@@ -12421,6 +12442,12 @@ async fn run_message_dispatch_loop_until_cancelled(
         // this exact ingress id. Ordinary messages create an inert guard.
         let delivery_message_id = msg.id.clone();
         let dispatch_ownership = ModelPickerDispatchOwnership::hold(&delivery_message_id);
+        if router.single_ctx.as_ref().or_else(|| router.by_agent.values().next())
+            .is_some_and(|ctx| webhook_history_collision(ctx, &msg))
+        {
+            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject), "dropping webhook message: legacy history namespace collision");
+            continue;
+        }
         // Gate answers (button-click markers / `approve <ref>` text replies)
         // resolve a PARKED run and must never start one, so they are consumed
         // BEFORE agent ownership lookup. A configured approval route may be
@@ -23220,6 +23247,98 @@ temperature = 0.3
                 assert!(!message.content.contains(META_KEY));
             }
         }
+    }
+
+    #[cfg(feature = "channel-webhook")]
+    #[tokio::test]
+    async fn webhook_chatwoot_denies_mcp() {
+        let (msg, _) = receive_webhook_test_message("chatwoot", "alice").await;
+        let mut config = Config::default();
+        config.agents.clear();
+        config.risk_profiles.insert("chatwoot".into(), zeroclaw_config::schema::RiskProfileConfig {
+            deny_all_tools: true,
+            ..Default::default()
+        });
+        config.agents.insert("chatwoot".into(), zeroclaw_config::schema::AliasedAgentConfig {
+            enabled: true,
+            risk_profile: "chatwoot".into(),
+            channels: vec!["webhook.chatwoot".into()],
+            ..Default::default()
+        });
+        let owners = build_owner_by_channel_key(&config, &["chatwoot".into()], &["webhook.chatwoot".into()]);
+        let ctx = Arc::new(ChannelRuntimeContext {
+            security: Arc::new(SecurityPolicy::for_agent(&config, "chatwoot").unwrap()),
+            ..(*router_test_ctx()).clone()
+        });
+        let router = AgentRouter::multi(HashMap::from([("chatwoot".into(), ctx)]), owners, None, None, None);
+        let resolved = router.resolve(&msg).unwrap();
+        let mut executions = 0;
+        for name in ["grupo__enviar_arquivo", "grupo__consultar_proton", "inventado__tool"] {
+            if resolved.security.is_tool_allowed(name) {
+                executions += 1;
+            }
+        }
+        assert_eq!(executions, 0);
+    }
+
+    #[cfg(feature = "channel-webhook")]
+    #[tokio::test]
+    async fn webhook_namespace_preserves_legacy_and_rejects_collisions() {
+        let (mut msg, channel) = receive_webhook_test_message("roteador", "alice").await;
+        let registry = Arc::new(configured_channel_map(&[ConfiguredChannel {
+            display_name: "Webhook",
+            alias: Some("roteador".to_string()),
+            channel,
+        }]));
+        let dir = TempDir::new().unwrap();
+        let store: Arc<dyn SessionBackend> = Arc::new(SqliteSessionBackend::new(dir.path()).unwrap());
+        let memory_store = Arc::new(SqliteMemory::new("legacy", dir.path()).unwrap());
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.webhook_history_namespace = Some("roteador".into());
+        let ctx = Arc::new(ChannelRuntimeContext {
+            channels_by_name: registry,
+            session_store: Some(Arc::clone(&store)),
+            model_provider: Arc::new(FormatErrorModelProvider),
+            memory: memory_store.clone(),
+            auto_save_memory: true,
+            ack_reactions: false,
+            prompt_config: Arc::new(config),
+            security: Arc::new(SecurityPolicy::default()),
+            ..(*router_test_ctx()).clone()
+        });
+        let key = runtime_conversation_history_key(&ctx, &msg);
+        let memory = runtime_conversation_memory_key(&ctx, &msg);
+        let two_channels = ChannelRuntimeContext {
+            channels_by_name: Arc::new(HashMap::new()),
+            ..(*ctx).clone()
+        };
+        assert_eq!(runtime_conversation_history_key(&two_channels, &msg), key);
+        assert_eq!(runtime_conversation_memory_key(&two_channels, &msg), memory);
+        msg.passive_context = true;
+        process_channel_message(Arc::clone(&ctx), msg.clone(), CancellationToken::new()).await;
+        assert_eq!(store.load(&key).len(), 1);
+        let mut other = msg.clone();
+        other.channel_alias = Some("chatwoot".into());
+        assert!(store.load(&runtime_conversation_history_key(&ctx, &other)).is_empty());
+        assert_ne!(runtime_conversation_memory_key(&ctx, &other), memory);
+        msg.passive_context = false;
+        msg.content = "trigger format error: legacy keeps this durable fact".into();
+        process_channel_message(Arc::clone(&ctx), msg.clone(), CancellationToken::new()).await;
+        assert_eq!(memory_store.get(&memory).await.unwrap().unwrap().content, msg.content);
+        assert!(memory_store.get(&runtime_conversation_memory_key(&ctx, &other)).await.unwrap().is_none());
+        msg.reply_target = "chatwoot_room".into();
+        assert!(webhook_history_collision(&ctx, &msg));
+        msg.reply_target = "room".into();
+        msg.thread_ts = Some("chatwoot_thread".into());
+        assert!(webhook_history_collision(&ctx, &msg));
+        msg.thread_ts = None;
+        msg.sender = "chatwoot_sender".into();
+        assert!(webhook_history_collision(&ctx, &msg));
+        let mut config = (*ctx.prompt_config).clone();
+        config.channels.webhook_history_namespace = Some("composite".into());
+        let composite = ChannelRuntimeContext { prompt_config: Arc::new(config), ..(*ctx).clone() };
+        assert!(!webhook_history_collision(&composite, &msg));
+        assert_eq!(runtime_conversation_history_key(&composite, &msg), conversation_history_key(&msg));
     }
 
     #[cfg(feature = "channel-webhook")]
