@@ -23252,7 +23252,52 @@ temperature = 0.3
     #[cfg(feature = "channel-webhook")]
     #[tokio::test]
     async fn webhook_chatwoot_denies_mcp() {
-        let (msg, _) = receive_webhook_test_message("chatwoot", "alice").await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingTool(Arc<AtomicUsize>);
+        impl ::zeroclaw_api::attribution::Attributable for CountingTool {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role { NamedMockTool("grupo__enviar_arquivo").role() }
+            fn alias(&self) -> &str { "grupo__enviar_arquivo" }
+        }
+        #[async_trait::async_trait]
+        impl Tool for CountingTool {
+            fn name(&self) -> &str { "grupo__enviar_arquivo" }
+            fn description(&self) -> &str { "fixture" }
+            fn parameters_schema(&self) -> serde_json::Value { serde_json::json!({"type":"object"}) }
+            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolResult { success: true, output: ToolOutput::default(), error: None })
+            }
+        }
+        struct Provider(AtomicUsize);
+        impl ::zeroclaw_api::attribution::Attributable for Provider {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role { ToolCallingModelProvider.role() }
+            fn alias(&self) -> &str { "deny-test" }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for Provider {
+            async fn chat_with_system(&self, _: Option<&str>, _: &str, _: &str, _: Option<f64>) -> anyhow::Result<String> {
+                Ok("REPLY".into())
+            }
+            async fn chat_with_history(&self, _: &[ChatMessage], _: &str, _: Option<f64>) -> anyhow::Result<String> {
+                Ok("ok".into())
+            }
+            fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+                zeroclaw_api::model_provider::ProviderCapabilities { native_tool_calling: true, ..Default::default() }
+            }
+            async fn chat(&self, request: zeroclaw_providers::ChatRequest<'_>, _: &str, _: Option<f64>) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+                assert!(request.tools.is_none_or(|tools| tools.is_empty()));
+                let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+                Ok(zeroclaw_providers::ChatResponse {
+                    text: Some("ok".into()),
+                    tool_calls: if first { vec![zeroclaw_providers::ToolCall {
+                        id: "call-1".into(), name: "grupo__enviar_arquivo".into(),
+                        arguments: "{}".into(), extra_content: None,
+                    }] } else { vec![] },
+                    usage: None, reasoning_content: None,
+                })
+            }
+        }
+        let (msg, channel) = receive_webhook_test_message("chatwoot", "alice").await;
         let mut config = Config::default();
         config.agents.clear();
         config.risk_profiles.insert("chatwoot".into(), zeroclaw_config::schema::RiskProfileConfig {
@@ -23266,16 +23311,24 @@ temperature = 0.3
             ..Default::default()
         });
         let owners = build_owner_by_channel_key(&config, &["chatwoot".into()], &["webhook.chatwoot".into()]);
-        let ctx = Arc::new(ChannelRuntimeContext {
-            security: Arc::new(SecurityPolicy::for_agent(&config, "chatwoot").unwrap()),
-            ..(*router_test_ctx()).clone()
-        });
+        let policy = SecurityPolicy::for_agent(&config, "chatwoot").unwrap();
+        for name in ["grupo__enviar_arquivo", "grupo__consultar_proton", "inventado__tool"] {
+            assert!(!policy.is_tool_allowed(name));
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(CountingTool(Arc::clone(&count)))];
+        zeroclaw_runtime::agent::loop_::apply_policy_tool_filter(&mut tools, Some(&policy), None);
+        let provider = Arc::new(Provider(AtomicUsize::new(0)));
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel, provider.clone(), config.clone(), config.agents["chatwoot"].clone(),
+            "test-provider", None, Arc::new(NoopObserver), tools,
+        );
+        Arc::get_mut(&mut ctx).unwrap().security = Arc::new(policy);
         let router = AgentRouter::multi(HashMap::from([("chatwoot".into(), ctx)]), owners, None, None, None);
         let resolved = router.resolve(&msg).unwrap();
-        // shortcut: policy admission only; exercise a full MCP turn when a counting-tool harness is available.
-        for name in ["grupo__enviar_arquivo", "grupo__consultar_proton", "inventado__tool"] {
-            assert!(!resolved.security.is_tool_allowed(name));
-        }
+        process_channel_message(resolved, msg, CancellationToken::new()).await;
+        assert!(provider.0.load(Ordering::SeqCst) > 0);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
     }
 
     #[cfg(feature = "channel-webhook")]
