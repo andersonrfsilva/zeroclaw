@@ -23272,13 +23272,10 @@ temperature = 0.3
         });
         let router = AgentRouter::multi(HashMap::from([("chatwoot".into(), ctx)]), owners, None, None, None);
         let resolved = router.resolve(&msg).unwrap();
-        let mut executions = 0;
+        // shortcut: policy admission only; exercise a full MCP turn when a counting-tool harness is available.
         for name in ["grupo__enviar_arquivo", "grupo__consultar_proton", "inventado__tool"] {
-            if resolved.security.is_tool_allowed(name) {
-                executions += 1;
-            }
+            assert!(!resolved.security.is_tool_allowed(name));
         }
-        assert_eq!(executions, 0);
     }
 
     #[cfg(feature = "channel-webhook")]
