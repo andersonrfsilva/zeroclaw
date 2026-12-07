@@ -2421,6 +2421,9 @@ fn find_latest_date_heading_before(prompt: &str, before: usize) -> Option<(usize
         .max_by_key(|(start, _)| *start)
 }
 
+/// Prefix of signed webhook turn ids; the suffix correlates router state.
+pub(crate) const CORRELATED_ID_PREFIX: &str = "webhook_request:";
+
 /// Build the volatile per-turn context that the model needs but the cached
 /// system prompt must NOT contain. The caller prepends the returned string
 /// to the current outgoing user turn; the cached conversation history copy
@@ -2453,8 +2456,8 @@ fn build_channel_turn_context_preamble(
     let channel_name = msg.channel.as_str();
     let reply_target = msg.reply_target.as_str();
     let sender = msg.sender.as_str();
-    // A signed tool context carries a correlation id that must stay outside the model.
-    let message_id = if msg.tool_context.is_some() {
+    // The signed webhook turn id correlates router state and must stay outside the model.
+    let message_id = if msg.id.starts_with(CORRELATED_ID_PREFIX) {
         String::new()
     } else {
         format!(
@@ -18489,18 +18492,17 @@ fn concurrent_persist_lock_serialization() {
 
 #[cfg(test)]
 #[test]
-fn turn_context_preamble_hides_correlated_id_when_tool_context_is_signed() {
+fn turn_context_preamble_hides_correlated_webhook_id() {
     let mut msg = zeroclaw_api::channel::ChannelMessage {
-        id: "webhook_request:aabbccddeeff00112233445566778899".into(),
+        id: "42".into(),
         sender: "lab".into(),
         reply_target: "thread".into(),
-        channel: "webhook".into(),
+        channel: "telegram".into(),
         ..Default::default()
     };
-    assert!(build_channel_turn_context_preamble(&msg, None).contains("aabbccddeeff"));
-    msg.tool_context = Some(zeroclaw_api::ToolCallContext(std::sync::Arc::new(
-        [("pedido".to_string(), "aabbccddeeff00112233445566778899".to_string())].into(),
-    )));
+    assert!(build_channel_turn_context_preamble(&msg, None).contains("message_id=42."));
+    msg.id = format!("{CORRELATED_ID_PREFIX}aabbccddeeff00112233445566778899");
+    msg.channel = "webhook".into();
     let preamble = build_channel_turn_context_preamble(&msg, None);
     assert!(!preamble.contains("aabbccddeeff") && !preamble.contains("message_id"));
     assert!(preamble.contains("sender=lab. The sender field"));

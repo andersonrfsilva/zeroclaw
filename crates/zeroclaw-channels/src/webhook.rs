@@ -569,7 +569,7 @@ async fn handle_webhook(
     StatusCode::OK
 }
 
-const CORRELATED_ID_PREFIX: &str = "webhook_request:";
+use crate::orchestrator::CORRELATED_ID_PREFIX;
 
 fn valid_hex_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
