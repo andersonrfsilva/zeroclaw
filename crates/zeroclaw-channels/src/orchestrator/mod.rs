@@ -2453,7 +2453,17 @@ fn build_channel_turn_context_preamble(
     let channel_name = msg.channel.as_str();
     let reply_target = msg.reply_target.as_str();
     let sender = msg.sender.as_str();
-    let message_id = msg.id.as_str();
+    // A signed tool context carries a correlation id that must stay outside the model.
+    let message_id = if msg.tool_context.is_some() {
+        String::new()
+    } else {
+        format!(
+            " message_id={}. The message_id field identifies this incoming \
+             message; pass it as the `message_id` argument when calling the \
+             `reaction` tool",
+            msg.id
+        )
+    };
 
     // Webhook contract: downstream services expect the *sender* as the
     // recipient and the thread/conversation identifier in `thread_id`.
@@ -2473,12 +2483,10 @@ fn build_channel_turn_context_preamble(
 
     let mut preamble = format!(
         "[turn-context] time={time} date={date} weekday={weekday} tz={tz} \
-         channel={channel} reply_target={reply_target} sender={sender} \
-         message_id={message_id}. The sender field is the platform-specific \
+         channel={channel} reply_target={reply_target} sender={sender}\
+         {message_id}. The sender field is the platform-specific \
          user ID of the person who sent this message. Use it to distinguish \
-         between different users. The message_id field identifies this \
-         incoming message; pass it as the `message_id` argument when calling \
-         the `reaction` tool. When scheduling delayed messages or reminders \
+         between different users. When scheduling delayed messages or reminders \
          via cron_add for this conversation, use {delivery_hint} so the \
          message reaches the user.\n\n",
         time = now.format("%H:%M:%S"),
@@ -18477,6 +18485,25 @@ fn concurrent_persist_lock_serialization() {
         4,
         "all 4 concurrent appends must be recorded"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn turn_context_preamble_hides_correlated_id_when_tool_context_is_signed() {
+    let mut msg = zeroclaw_api::channel::ChannelMessage {
+        id: "webhook_request:aabbccddeeff00112233445566778899".into(),
+        sender: "lab".into(),
+        reply_target: "thread".into(),
+        channel: "webhook".into(),
+        ..Default::default()
+    };
+    assert!(build_channel_turn_context_preamble(&msg, None).contains("aabbccddeeff"));
+    msg.tool_context = Some(zeroclaw_api::ToolCallContext(std::sync::Arc::new(
+        [("pedido".to_string(), "aabbccddeeff00112233445566778899".to_string())].into(),
+    )));
+    let preamble = build_channel_turn_context_preamble(&msg, None);
+    assert!(!preamble.contains("aabbccddeeff") && !preamble.contains("message_id"));
+    assert!(preamble.contains("sender=lab. The sender field"));
 }
 
 #[cfg(test)]
