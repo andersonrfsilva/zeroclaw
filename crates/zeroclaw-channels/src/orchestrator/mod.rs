@@ -4734,6 +4734,19 @@ fn should_rollback_failed_user_turn(error: &anyhow::Error) -> bool {
     zeroclaw_providers::reliable::is_non_retryable(error)
 }
 
+fn capacity_notice(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    let rest = seconds % 60;
+    let wait = match (minutes, rest) {
+        (0, 1) => "1 segundo".to_owned(),
+        (0, s) => format!("{s} segundos"),
+        (1, 0) => "1 minuto".to_owned(),
+        (m, 0) => format!("{m} minutos"),
+        (m, s) => format!("{m} min e {s} s"),
+    };
+    format!("Estou temporariamente sobrecarregado. Tente novamente em {wait}.")
+}
+
 /// Select the user-facing channel failure after preserving the typed terminal
 /// cause. Substring-based transient hints remain a fallback only: an earlier
 /// transport failure in an aggregate must not mask the final terminal cause.
@@ -11538,16 +11551,27 @@ async fn process_channel_message_body(
                     );
                 }
                 if let Some(channel) = target_channel.as_ref() {
-                    let user_msg = channel_user_error_message(&e, &safe_error);
+                    let mut reply = SendMessage::reply_to(&msg, "").suppress_voice();
                     // Cancel any in-progress draft (don't finalize it with the
                     // error text, which would trigger TTS on the error message)
                     // then deliver the error as a plain suppressed send.
                     if let Some(ref draft_id) = draft_message_id {
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
-                    let _ = channel
-                        .send(&SendMessage::reply_to(&msg, user_msg).suppress_voice())
-                        .await;
+                    #[cfg(feature = "channel-webhook")]
+                    let wait = (channel.name() == "webhook" && crate::webhook::reply_request_id(&reply).is_some())
+                        .then(|| e.chain().find_map(|cause| cause.downcast_ref::<zeroclaw_providers::reliable::ProviderHttpError>()))
+                        .flatten()
+                        .and_then(|http| http.capacity_wait_secs());
+                    #[cfg(not(feature = "channel-webhook"))]
+                    let wait: Option<u64> = None;
+                    if let Some(seconds) = wait {
+                        reply.content = capacity_notice(seconds);
+                        let _ = channel.send_final(&reply).await;
+                    } else {
+                        reply.content = channel_user_error_message(&e, &safe_error);
+                        let _ = channel.send(&reply).await;
+                    }
                 }
             }
         }
@@ -20890,6 +20914,15 @@ pub(crate) mod tests {
         );
         assert_eq!(delivered.matches("---").count(), 1, "{delivered}");
         assert_eq!(delivered.matches("🛡️").count(), 1);
+    }
+
+    #[test]
+    fn capacity_notice_shows_remaining_wait() {
+        for (seconds, text) in [(1, "1 segundo"), (59, "59 segundos"), (60, "1 minuto"),
+                                (420, "7 minutos"), (422, "7 min e 2 s")] {
+            assert_eq!(capacity_notice(seconds),
+                format!("Estou temporariamente sobrecarregado. Tente novamente em {text}."));
+        }
     }
 
     #[test]
