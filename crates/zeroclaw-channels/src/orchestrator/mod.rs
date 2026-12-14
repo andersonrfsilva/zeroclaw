@@ -4747,6 +4747,33 @@ fn capacity_notice(seconds: u64) -> String {
     format!("Estou temporariamente sobrecarregado. Tente novamente em {wait}.")
 }
 
+pub(super) async fn send_turn_failure(
+    channel: &dyn Channel,
+    mut reply: SendMessage,
+    error: Option<&anyhow::Error>,
+) -> anyhow::Result<()> {
+    // Only a final, sanitized callback may consume a router request.
+    #[cfg(feature = "channel-webhook")]
+    if channel.name() == "webhook" && crate::webhook::reply_request_id(&reply).is_some() {
+        reply.content = match error {
+            Some(err) => err
+                .chain()
+                .find_map(|cause| {
+                    cause.downcast_ref::<zeroclaw_providers::reliable::ProviderHttpError>()
+                })
+                .and_then(|http| http.capacity_wait_secs())
+                .map(capacity_notice)
+                .unwrap_or_else(|| {
+                    "Não consegui concluir o pedido agora. Tente novamente em alguns instantes.".into()
+                }),
+            None => "O tempo para concluir o pedido esgotou. Tente novamente em alguns instantes."
+                .into(),
+        };
+        return channel.send_final(&reply).await;
+    }
+    channel.send(&reply).await
+}
+
 /// Select the user-facing channel failure after preserving the typed terminal
 /// cause. Substring-based transient hints remain a fallback only: an earlier
 /// transport failure in an aggregate must not mask the final terminal cause.
@@ -11455,9 +11482,8 @@ async fn process_channel_message_body(
                     if let Some(draft_id) = draft_message_id.as_deref() {
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
-                    let _ = channel
-                        .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
-                        .await;
+                    let reply = SendMessage::reply_to(&msg, error_text).suppress_voice();
+                    let _ = send_turn_failure(channel.as_ref(), reply, Some(&e)).await;
                 }
             } else {
                 let context_window_exceeded =
@@ -11551,27 +11577,15 @@ async fn process_channel_message_body(
                     );
                 }
                 if let Some(channel) = target_channel.as_ref() {
-                    let mut reply = SendMessage::reply_to(&msg, "").suppress_voice();
+                    let reply = SendMessage::reply_to(&msg, channel_user_error_message(&e, &safe_error))
+                        .suppress_voice();
                     // Cancel any in-progress draft (don't finalize it with the
                     // error text, which would trigger TTS on the error message)
                     // then deliver the error as a plain suppressed send.
                     if let Some(ref draft_id) = draft_message_id {
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
-                    #[cfg(feature = "channel-webhook")]
-                    let wait = (channel.name() == "webhook" && crate::webhook::reply_request_id(&reply).is_some())
-                        .then(|| e.chain().find_map(|cause| cause.downcast_ref::<zeroclaw_providers::reliable::ProviderHttpError>()))
-                        .flatten()
-                        .and_then(|http| http.capacity_wait_secs());
-                    #[cfg(not(feature = "channel-webhook"))]
-                    let wait: Option<u64> = None;
-                    if let Some(seconds) = wait {
-                        reply.content = capacity_notice(seconds);
-                        let _ = channel.send_final(&reply).await;
-                    } else {
-                        reply.content = channel_user_error_message(&e, &safe_error);
-                        let _ = channel.send(&reply).await;
-                    }
+                    let _ = send_turn_failure(channel.as_ref(), reply, Some(&e)).await;
                 }
             }
         }
@@ -11624,9 +11638,8 @@ async fn process_channel_message_body(
                 if let Some(draft_id) = draft_message_id.as_deref() {
                     let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                 }
-                let _ = channel
-                    .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
-                    .await;
+                let reply = SendMessage::reply_to(&msg, error_text).suppress_voice();
+                let _ = send_turn_failure(channel.as_ref(), reply, None).await;
             }
         }
     }

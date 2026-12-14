@@ -686,8 +686,7 @@ impl Channel for WebhookChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> Result<()> {
-        // The orchestrator uses send() for provider failures and notices.
-        // Only its final answer may spend a router request.
+        // Intermediate notices must not consume the final callback.
         if reply_request_id(message).is_some() {
             return Ok(());
         }
@@ -1110,6 +1109,38 @@ mod tests {
             ch.send_final(&SendMessage::reply_to(msg, "final"))
                 .await
                 .unwrap();
+        }
+        assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn webhook_router_terminal_failure_notifies_once_without_diagnostics() {
+        let mock = wiremock::MockServer::start().await;
+        let ch = make_channel_to(&format!("{}/callback", mock.uri()));
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&mock)
+            .await;
+        let (port, mut rx, _jh) = spawn_webhook(make_channel_with_alias("roteador")).await;
+        let failed = anyhow::anyhow!("HTTP 502 server_error private request ID");
+        for (id, error, expected) in [
+            ("1234567890abcdef1234567890abcdef", Some(&failed), "Não consegui concluir"),
+            ("abcdef1234567890abcdef1234567890", None, "O tempo para concluir"),
+        ] {
+            let body = serde_json::json!({
+                "sender": "member", "content": "hello", "thread_id": "ti", "request_id": id
+            });
+            assert_eq!(post_signed(port, "mysecret", &body).await, 200);
+            let msg = rx.recv().await.unwrap();
+            let reply = SendMessage::reply_to(&msg, "private details").suppress_voice();
+            ch.send(&reply).await.unwrap();
+            crate::orchestrator::send_turn_failure(&ch, reply, error).await.unwrap();
+            let requests = mock.received_requests().await.unwrap();
+            let sent: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+            assert_eq!(sent["request_id"], id);
+            assert_eq!(sent["recipient"], "ti");
+            assert!(sent["content"].as_str().unwrap().starts_with(expected));
+            assert!(!sent.to_string().contains("private"));
         }
         assert_eq!(mock.received_requests().await.unwrap().len(), 2);
     }
