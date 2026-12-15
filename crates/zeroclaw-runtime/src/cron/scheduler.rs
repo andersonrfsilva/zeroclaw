@@ -26,7 +26,7 @@ use zeroclaw_log::Instrument;
 const MIN_POLL_SECONDS: u64 = 5;
 const SHELL_JOB_TIMEOUT_SECS: u64 = 120;
 const SCHEDULER_COMPONENT: &str = "scheduler";
-pub(crate) const CRON_AGENT_DEFAULT_EXCLUDED_TOOLS: &[&str] = &[
+const CRON_AGENT_DEFAULT_EXCLUDED_TOOLS: &[&str] = &[
     "cron_add",
     "cron_update",
     "cron_remove",
@@ -800,12 +800,9 @@ async fn execute_job_now_with_runtime(
     .await
 }
 
-/// Gluon: scheduler mutation tools are excluded from every agent cron run, even
-/// with an explicit `allowed_tools`, so a scheduled task can never create, edit,
-/// trigger or remove tasks, whoever created it.
 fn cron_agent_run_policy(base: &SecurityPolicy, job: &CronJob) -> SecurityPolicy {
     let mut policy = base.clone();
-    if !matches!(job.job_type, JobType::Agent) {
+    if !matches!(job.job_type, JobType::Agent) || job.allowed_tools.is_some() {
         return policy;
     }
 
@@ -1167,9 +1164,7 @@ async fn run_agent_job(
     };
     let run_result = match job.session_target {
         SessionTarget::Main | SessionTarget::Isolated => {
-            // A manual cron job can run inline as a tool, but it starts an
-            // independent turn and must not inherit the caller's metadata.
-            let turn: futures_util::future::BoxFuture<'_, Result<String>> = Box::pin(
+            Box::pin(
                 crate::agent::run(
                     config.clone(),
                     agent_alias,
@@ -1187,8 +1182,8 @@ async fn run_agent_job(
                     run_overrides,
                 )
                 .instrument(subagent_span),
-            );
-            zeroclaw_api::TOOL_LOOP_CONTEXT.scope(None, turn).await
+            )
+            .await
         }
     };
 
@@ -2017,21 +2012,18 @@ mod tests {
     }
 
     #[test]
-    fn cron_agent_run_policy_excludes_scheduler_tools_even_when_allowlisted() {
+    fn cron_agent_run_policy_respects_explicit_allowed_tools() {
         let security = SecurityPolicy::default();
         let mut job = test_job("");
         job.job_type = JobType::Agent;
-        job.allowed_tools = Some(vec!["cron_add".into(), "cron_run".into(), "http_request".into()]);
+        job.allowed_tools = Some(vec!["cron_add".into()]);
 
         let policy = cron_agent_run_policy(&security, &job);
 
-        for tool in CRON_AGENT_DEFAULT_EXCLUDED_TOOLS {
-            assert!(
-                !policy.is_tool_allowed(tool),
-                "{tool} must stay excluded even when the job allowlists it"
-            );
-        }
-        assert!(policy.is_tool_allowed("http_request"));
+        assert!(
+            policy.is_tool_allowed("cron_add"),
+            "explicit cron job allowed_tools should remain the override for intentional scheduler automation"
+        );
     }
 
     #[test]

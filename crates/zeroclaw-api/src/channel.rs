@@ -447,8 +447,6 @@ pub struct ChannelMessage {
     /// from message text, a reply parent, or room state. `false` means text
     /// or unknown.
     pub voice_origin: bool,
-    /// Private MCP metadata set by the authenticated webhook channel.
-    pub tool_context: Option<crate::ToolCallContext>,
 }
 
 /// Message to send through a channel

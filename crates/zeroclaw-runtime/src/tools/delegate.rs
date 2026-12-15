@@ -27,7 +27,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
-use zeroclaw_api::TOOL_LOOP_CONTEXT;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::schema::{
     AliasedAgentConfig, Config, DelegateExecutionMode, DelegateToolConfig, ModelProviderConfig,
@@ -3376,7 +3375,6 @@ impl DelegateTool {
         // detached task charges the caller's bucket, not the fallback
         // __global__ budget.
         let parent_thread_id = TOOL_LOOP_THREAD_ID.try_with(|v| v.clone()).ok().flatten();
-        let parent_tool_context = TOOL_LOOP_CONTEXT.try_with(Clone::clone).ok().flatten();
         // Captured here and restored inside the task: a background delegation
         // leaves the caller's task, and with it the SOP step scope this call was
         // made under. Backgrounding the work must not widen what it may do.
@@ -3482,7 +3480,7 @@ impl DelegateTool {
                     () = child_token.cancelled() => {
                         Err("Cancelled by parent session".to_string())
                     }
-                    result = TOOL_LOOP_CONTEXT.scope(parent_tool_context, worker) => {
+                    result = worker => {
                         match result {
                             Ok(tool_result) => {
                                 if tool_result.success {
@@ -3730,7 +3728,6 @@ impl DelegateTool {
         // sender's action budget. Capture the sender scope before spawning
         // and restore it around each worker's entire execution.
         let parent_thread_id = TOOL_LOOP_THREAD_ID.try_with(|v| v.clone()).ok().flatten();
-        let parent_tool_context = TOOL_LOOP_CONTEXT.try_with(Clone::clone).ok().flatten();
         for (index, agent_name) in agent_names.iter().enumerate() {
             let agents = Arc::clone(&self.agents);
             let security = Arc::clone(&self.security);
@@ -3780,7 +3777,6 @@ impl DelegateTool {
             let session_key = parent_session_key.clone();
             let inherited_budget = parent_budget.clone();
             let thread_scope = parent_thread_id.clone();
-            let tool_context = parent_tool_context.clone();
             let step_scope = parent_step_scope.clone();
             let memory = self.memory.clone();
             let task_control_plane = Arc::clone(&self.task_control_plane);
@@ -3861,7 +3857,7 @@ impl DelegateTool {
                                                 DelegateAdmission::Required,
                                                 target_execution_admission,
                                             ));
-                                            TOOL_LOOP_CONTEXT.scope(tool_context, worker).await
+                                            worker.await
                                         })
                                         .await
                                 }),
@@ -10519,108 +10515,6 @@ mod tests {
             "sub-tool receipt must be tagged with the tool name and a zc-receipt- HMAC token, got: {}",
             receipts[0]
         );
-    }
-
-    #[tokio::test]
-    async fn delegated_workers_inherit_tool_context() {
-        struct ContextProbe(tokio::sync::mpsc::UnboundedSender<Option<String>>);
-
-        impl zeroclaw_api::attribution::Attributable for ContextProbe {
-            fn role(&self) -> zeroclaw_api::attribution::Role {
-                zeroclaw_api::attribution::Attributable::role(&EchoTool)
-            }
-
-            fn alias(&self) -> &str {
-                self.name()
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl Tool for ContextProbe {
-            fn name(&self) -> &str {
-                "context_probe"
-            }
-
-            fn description(&self) -> &str {
-                "Observe the current tool context without returning it"
-            }
-
-            fn parameters_schema(&self) -> serde_json::Value {
-                json!({"type": "object"})
-            }
-
-            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
-                let pedido = TOOL_LOOP_CONTEXT
-                    .try_with(|context| context.as_ref().and_then(|c| c.0.get("pedido")).cloned())
-                    .ok()
-                    .flatten();
-                self.0.send(pedido).unwrap();
-                Ok(ToolResult {
-                    success: true,
-                    output: "ok".into(),
-                    error: None,
-                })
-            }
-        }
-
-        for args in [
-            json!({"agent": "target", "prompt": "check"}),
-            json!({"parallel": ["target"], "prompt": "check"}),
-            json!({"agent": "target", "prompt": "check", "background": true}),
-        ] {
-            let temp = TempDir::new().unwrap();
-            let (server, _) = start_scripted_chat_server(&[
-                chat_completion_tool_call("context_probe", "call_probe", json!({})),
-                json!({"choices": [{"message": {"content": "finished"}}]}),
-            ])
-            .await;
-            let mut config = bounded_depth_matrix_fixture(
-                &temp,
-                &server.uri,
-                &[
-                    ("caller", &["target"], "bounded"),
-                    ("target", &[], "bounded"),
-                ],
-                &[("bounded", 2, 20)],
-            );
-            Arc::get_mut(&mut config)
-                .unwrap()
-                .risk_profiles
-                .get_mut("target")
-                .unwrap()
-                .auto_approve
-                .push("context_probe".into());
-            let (probe, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let tool = bounded_subdelegation_tool(&config)
-                .with_workspace_dir(temp.path().join("workspace"))
-                .with_task_control_plane(task_control_plane(Arc::new(
-                    SqliteTaskStore::new_in_memory().unwrap(),
-                )))
-                .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(ContextProbe(probe))])));
-            let entries = [("pedido".into(), "originating-request".into())]
-                .into_iter()
-                .collect();
-            let context = zeroclaw_api::ToolCallContext(Arc::new(entries));
-            let is_background = args["background"] == true;
-            let result = TOOL_LOOP_CONTEXT
-                .scope(Some(context), tool.execute(args))
-                .await
-                .unwrap();
-            assert!(result.success, "{result:?}");
-            let observed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                .await
-                .unwrap();
-            assert_eq!(observed.flatten().as_deref(), Some("originating-request"));
-            if is_background {
-                let task_id = result
-                    .output
-                    .lines()
-                    .find_map(|line| line.strip_prefix("task_id: "))
-                    .unwrap();
-                let terminal = wait_for_terminal_background_result(&tool, task_id).await;
-                assert_eq!(terminal.status, BackgroundTaskStatus::Completed);
-            }
-        }
     }
 
     #[tokio::test]
