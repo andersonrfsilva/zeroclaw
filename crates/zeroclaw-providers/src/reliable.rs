@@ -784,6 +784,7 @@ pub fn is_non_retryable(err: &anyhow::Error) -> bool {
 fn is_terminal_provider_failure(err: &anyhow::Error) -> bool {
     has_typed_non_retryable_marker(err)
         || err.downcast_ref::<AnthropicRefusalError>().is_some()
+        || err.downcast_ref::<ProviderHttpError>().and_then(ProviderHttpError::capacity_wait_secs).is_some()
         || is_non_retryable_rate_limit(err)
         || (is_non_retryable(err) && !is_overloaded(err))
 }
@@ -1046,6 +1047,31 @@ impl ProviderHttpError {
     #[must_use]
     pub fn status(&self) -> u16 {
         self.status
+    }
+
+    /// Only the Codex capacity response and its local quota-proxy cooldown.
+    /// A generic 429 may be a billing limit, not temporary overload.
+    pub fn capacity_wait_secs(&self) -> Option<u64> {
+        if !matches!(self.status, 429 | 502 | 503) {
+            return None;
+        }
+        let (_, body) = self.message.split_once("): ")?;
+        let json: serde_json::Value = serde_json::from_str(body).ok()?;
+        let message = json["error"]["message"].as_str()?;
+        let seconds = if self.status == 429
+            && let Some(value) = message.strip_prefix("Modelo temporariamente ocupado. Retry-After: ")
+        {
+            value.parse().ok()?
+        } else {
+            let rest = message.strip_prefix("Codex error event: Codex is at capacity")?;
+            let (_, value) = rest.rsplit_once(" retry-after-ms=")?;
+            let ms: f64 = value.parse().ok()?;
+            if !ms.is_finite() || !(0.0..1e12).contains(&ms) {
+                return None;
+            }
+            (ms / 1000.0).ceil() as u64
+        };
+        (seconds > 0).then_some(seconds)
     }
 }
 
@@ -7729,6 +7755,32 @@ mod tests {
         ))
         .context("429 Too Many Requests");
         assert!(is_non_retryable(&error));
+    }
+
+    #[test]
+    fn capacity_wait_survives_provider_exhaustion_without_retrying() {
+        for (status, message, expected) in [
+            (502, "Codex error event: Codex is at capacity, please try again later (private) retry-after-ms=422000", Some(422)),
+            (503, "Codex error event: Codex is at capacity retry-after-ms=1000.5", Some(2)),
+            (429, "Modelo temporariamente ocupado. Retry-After: 59", Some(59)),
+            (429, "Quota exceeded. Retry-After: 60", None),
+            (502, "Codex error event: Codex is at capacity retry-after-ms=bad", None),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let body = serde_json::json!({"error":{"message":message}}).to_string();
+            let error = crate::api_error_from_parts("Anthropic", status, &body);
+            let http = ProviderHttpError::new(status, error.to_string());
+            assert_eq!(http.capacity_wait_secs(), expected);
+            let error = anyhow::Error::new(http);
+            if expected.is_some() {
+                assert!(is_terminal_provider_failure(&error));
+                let terminal = provider_exhausted(reliable_terminal_error_with_cause(
+                    None, FailureEvents::default(), None, false, Some(error),
+                ));
+                assert_eq!(terminal.chain().find_map(|cause| cause.downcast_ref::<ProviderHttpError>())
+                    .and_then(ProviderHttpError::capacity_wait_secs), expected);
+            }
+        }
     }
 
     #[test]

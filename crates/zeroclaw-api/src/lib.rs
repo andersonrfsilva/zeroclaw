@@ -32,10 +32,23 @@ pub mod turn_stop;
 pub mod vad;
 pub mod webhook;
 
+/// Trusted per-message metadata for MCP calls, never part of a model message.
+#[derive(Clone)]
+pub struct ToolCallContext(pub std::sync::Arc<std::collections::BTreeMap<String, String>>);
+
+impl std::fmt::Debug for ToolCallContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolCallContext(..)")
+    }
+}
+
 tokio::task_local! {
     /// Current thread/sender ID for per-sender rate limiting.
     /// Set by the agent loop, read by SecurityPolicy.
     pub static TOOL_LOOP_THREAD_ID: Option<String>;
+
+    /// Private metadata from the message that started this turn, not its thread.
+    pub static TOOL_LOOP_CONTEXT: Option<ToolCallContext>;
 
     /// Override for tool choice mode, set by the agent loop.
     /// Read by model_providers that support native tool calling.

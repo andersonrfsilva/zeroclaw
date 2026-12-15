@@ -105,6 +105,19 @@ fn child_run_overrides(policy: Arc<SecurityPolicy>) -> AgentRunOverrides {
     }
 }
 
+/// Gluon: a SubAgent never manages scheduled tasks. Its sub-turn has no channel,
+/// so the webhook delivery pin that keeps a job inside its group cannot apply.
+fn without_scheduler_tools(parent: &SecurityPolicy) -> SecurityPolicy {
+    let mut policy = parent.clone();
+    let excluded = policy.excluded_tools.get_or_insert_with(Vec::new);
+    for tool in crate::cron::scheduler::CRON_AGENT_DEFAULT_EXCLUDED_TOOLS {
+        if !excluded.iter().any(|existing| existing == tool) {
+            excluded.push((*tool).to_string());
+        }
+    }
+    policy
+}
+
 #[async_trait]
 impl Tool for SpawnSubagentTool {
     fn requires_unrestricted_principal(&self) -> bool {
@@ -227,7 +240,12 @@ impl Tool for SpawnSubagentTool {
             &self.parent_alias,
             Arc::clone(&self.security),
         )
-        .and_then(|spawn| spawn.build(SubAgentOverrides::default()))
+        .and_then(|spawn| {
+            spawn.build(SubAgentOverrides {
+                policy: Some(without_scheduler_tools(&self.security)),
+                ..SubAgentOverrides::default()
+            })
+        })
         {
             Ok(ctx) => ctx,
             Err(e) => {
@@ -353,6 +371,24 @@ mod tests {
             },
         );
         config
+    }
+
+    #[test]
+    fn subagent_policy_drops_scheduler_tools_and_keeps_the_rest() {
+        let config = config_with_agent("alpha");
+        let parent = SecurityPolicy::default();
+        let ctx = SubAgentSpawn::for_agent_with_policy(&config, "alpha", Arc::new(parent.clone()))
+            .and_then(|spawn| {
+                spawn.build(SubAgentOverrides {
+                    policy: Some(without_scheduler_tools(&parent)),
+                    ..SubAgentOverrides::default()
+                })
+            })
+            .expect("narrowed policy is accepted");
+        for tool in crate::cron::scheduler::CRON_AGENT_DEFAULT_EXCLUDED_TOOLS {
+            assert!(!ctx.policy.is_tool_allowed(tool), "{tool} must not reach a subagent");
+        }
+        assert!(ctx.policy.is_tool_allowed("http_request"));
     }
 
     #[tokio::test]

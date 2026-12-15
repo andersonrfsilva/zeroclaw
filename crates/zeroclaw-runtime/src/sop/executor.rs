@@ -1071,6 +1071,9 @@ async fn drive_headless_run(
                                     ..Default::default()
                                 },
                             ));
+                            let turn: futures_util::future::BoxFuture<'_, Result<String>> = turn;
+                            // Headless steps start a new turn even when driven inline.
+                            let turn = zeroclaw_api::TOOL_LOOP_CONTEXT.scope(None, turn);
                             // Canonical run attribution for every provider and
                             // tool event the step turn emits, so a run-filtered
                             // log query (and an OTLP collector) sees what the

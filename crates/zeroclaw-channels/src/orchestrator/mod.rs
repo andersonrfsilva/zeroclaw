@@ -1796,6 +1796,30 @@ pub fn conversation_history_key(msg: &zeroclaw_api::channel::ChannelMessage) -> 
     conversation_history_key_in_scope(msg, &channel_scope(msg))
 }
 
+fn webhook_legacy_scope(ctx: &ChannelRuntimeContext, msg: &zeroclaw_api::channel::ChannelMessage) -> bool {
+    if msg.channel != "webhook" {
+        return false;
+    }
+    match ctx.prompt_config.channels.webhook_history_namespace.as_deref() {
+        Some("composite") => false,
+        Some(owner) => msg.channel_alias.as_deref() == Some(owner),
+        None => ctx.channels_by_name.contains_key("webhook"),
+    }
+}
+
+fn webhook_history_collision(ctx: &ChannelRuntimeContext, msg: &zeroclaw_api::channel::ChannelMessage) -> bool {
+    let Some(owner) = ctx.prompt_config.channels.webhook_history_namespace.as_deref() else {
+        return false;
+    };
+    if owner == "composite" || msg.channel != "webhook" || msg.channel_alias.as_deref() != Some(owner) {
+        return false;
+    }
+    let other = if owner == "roteador" { "chatwoot" } else { "roteador" };
+    let prefix = format!("webhook_{}_", sanitize_session_key(other));
+    conversation_history_key_in_scope(msg, "webhook").starts_with(&prefix)
+        || conversation_memory_key_in_scope(msg, "webhook").starts_with(&prefix)
+}
+
 /// Resolve the history namespace from the live channel registry.
 ///
 /// Webhook inbound messages always retain their configured alias for owner
@@ -1806,7 +1830,7 @@ fn runtime_conversation_history_key(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> String {
-    if msg.channel == "webhook" && ctx.channels_by_name.contains_key("webhook") {
+    if webhook_legacy_scope(ctx, msg) {
         conversation_history_key_in_scope(msg, &msg.channel)
     } else {
         conversation_history_key(msg)
@@ -1822,10 +1846,7 @@ fn runtime_conversation_memory_key(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> String {
-    if msg.channel == "webhook"
-        && msg.channel_alias.is_some()
-        && !ctx.channels_by_name.contains_key("webhook")
-    {
+    if msg.channel == "webhook" && msg.channel_alias.is_some() && !webhook_legacy_scope(ctx, msg) {
         conversation_memory_key_in_scope(msg, &channel_scope(msg))
     } else {
         conversation_memory_key(msg)
@@ -2400,6 +2421,9 @@ fn find_latest_date_heading_before(prompt: &str, before: usize) -> Option<(usize
         .max_by_key(|(start, _)| *start)
 }
 
+/// Prefix of signed webhook turn ids; the suffix correlates router state.
+pub(crate) const CORRELATED_ID_PREFIX: &str = "webhook_request:";
+
 /// Build the volatile per-turn context that the model needs but the cached
 /// system prompt must NOT contain. The caller prepends the returned string
 /// to the current outgoing user turn; the cached conversation history copy
@@ -2432,7 +2456,17 @@ fn build_channel_turn_context_preamble(
     let channel_name = msg.channel.as_str();
     let reply_target = msg.reply_target.as_str();
     let sender = msg.sender.as_str();
-    let message_id = msg.id.as_str();
+    // The signed webhook turn id correlates router state and must stay outside the model.
+    let message_id = if msg.id.starts_with(CORRELATED_ID_PREFIX) {
+        String::new()
+    } else {
+        format!(
+            " message_id={}. The message_id field identifies this incoming \
+             message; pass it as the `message_id` argument when calling the \
+             `reaction` tool",
+            msg.id
+        )
+    };
 
     // Webhook contract: downstream services expect the *sender* as the
     // recipient and the thread/conversation identifier in `thread_id`.
@@ -2452,12 +2486,10 @@ fn build_channel_turn_context_preamble(
 
     let mut preamble = format!(
         "[turn-context] time={time} date={date} weekday={weekday} tz={tz} \
-         channel={channel} reply_target={reply_target} sender={sender} \
-         message_id={message_id}. The sender field is the platform-specific \
+         channel={channel} reply_target={reply_target} sender={sender}\
+         {message_id}. The sender field is the platform-specific \
          user ID of the person who sent this message. Use it to distinguish \
-         between different users. The message_id field identifies this \
-         incoming message; pass it as the `message_id` argument when calling \
-         the `reaction` tool. When scheduling delayed messages or reminders \
+         between different users. When scheduling delayed messages or reminders \
          via cron_add for this conversation, use {delivery_hint} so the \
          message reaches the user.\n\n",
         time = now.format("%H:%M:%S"),
@@ -4700,6 +4732,46 @@ fn should_rollback_failed_user_turn(error: &anyhow::Error) -> bool {
     }
 
     zeroclaw_providers::reliable::is_non_retryable(error)
+}
+
+fn capacity_notice(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    let rest = seconds % 60;
+    let wait = match (minutes, rest) {
+        (0, 1) => "1 segundo".to_owned(),
+        (0, s) => format!("{s} segundos"),
+        (1, 0) => "1 minuto".to_owned(),
+        (m, 0) => format!("{m} minutos"),
+        (m, s) => format!("{m} min e {s} s"),
+    };
+    format!("Estou temporariamente sobrecarregado. Tente novamente em {wait}.")
+}
+
+pub(super) async fn send_turn_failure(
+    channel: &dyn Channel,
+    mut reply: SendMessage,
+    error: Option<&anyhow::Error>,
+) -> anyhow::Result<()> {
+    // Only a final, sanitized callback may consume a router request.
+    #[cfg(feature = "channel-webhook")]
+    if channel.name() == "webhook" && crate::webhook::reply_request_id(&reply).is_some() {
+        reply.content = match error {
+            Some(err) => err
+                .chain()
+                .find_map(|cause| {
+                    cause.downcast_ref::<zeroclaw_providers::reliable::ProviderHttpError>()
+                })
+                .and_then(|http| http.capacity_wait_secs())
+                .map(capacity_notice)
+                .unwrap_or_else(|| {
+                    "Não consegui concluir o pedido agora. Tente novamente em alguns instantes.".into()
+                }),
+            None => "O tempo para concluir o pedido esgotou. Tente novamente em alguns instantes."
+                .into(),
+        };
+        return channel.send_final(&reply).await;
+    }
+    channel.send(&reply).await
 }
 
 /// Select the user-facing channel failure after preserving the typed terminal
@@ -8243,6 +8315,17 @@ impl Channel for ApprovalTypingChannel {
             .discard_draft_turn(recipient, message_id, text)
             .await
     }
+
+    // Gluon: tool dispatch signals progress (a subagent starting) as a reaction
+    // through this wrapper; the trait default would silently drop it.
+    async fn add_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> anyhow::Result<()> {
+        self.inner.add_reaction(channel_id, message_id, emoji).await
+    }
 }
 
 /// Run the modifying `on_message_received` hook and return the message the
@@ -10479,6 +10562,7 @@ async fn process_channel_message_body(
         ctx.prompt_config
             .effective_max_execution_tree_iterations(&ctx.agent_alias),
     );
+    let tool_context = msg.tool_context.take();
     let scoped_turn = scope_provider_fallback(Box::pin(async {
         let llm_result = loop {
             let thread_scope_id = msg
@@ -10743,6 +10827,7 @@ async fn process_channel_message_body(
         let safeguard = take_last_safeguard_fallback();
         (llm_result, fb, safeguard)
     }));
+    let scoped_turn = zeroclaw_api::TOOL_LOOP_CONTEXT.scope(tool_context, scoped_turn);
     let ((llm_result, fallback_info, safeguard_notice), prompt_usage) =
         zeroclaw_runtime::agent::context_usage::capture(
             turn_id.clone(),
@@ -11397,9 +11482,8 @@ async fn process_channel_message_body(
                     if let Some(draft_id) = draft_message_id.as_deref() {
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
-                    let _ = channel
-                        .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
-                        .await;
+                    let reply = SendMessage::reply_to(&msg, error_text).suppress_voice();
+                    let _ = send_turn_failure(channel.as_ref(), reply, Some(&e)).await;
                 }
             } else {
                 let context_window_exceeded =
@@ -11493,16 +11577,15 @@ async fn process_channel_message_body(
                     );
                 }
                 if let Some(channel) = target_channel.as_ref() {
-                    let user_msg = channel_user_error_message(&e, &safe_error);
+                    let reply = SendMessage::reply_to(&msg, channel_user_error_message(&e, &safe_error))
+                        .suppress_voice();
                     // Cancel any in-progress draft (don't finalize it with the
                     // error text, which would trigger TTS on the error message)
                     // then deliver the error as a plain suppressed send.
                     if let Some(ref draft_id) = draft_message_id {
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
-                    let _ = channel
-                        .send(&SendMessage::reply_to(&msg, user_msg).suppress_voice())
-                        .await;
+                    let _ = send_turn_failure(channel.as_ref(), reply, Some(&e)).await;
                 }
             }
         }
@@ -11555,9 +11638,8 @@ async fn process_channel_message_body(
                 if let Some(draft_id) = draft_message_id.as_deref() {
                     let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                 }
-                let _ = channel
-                    .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
-                    .await;
+                let reply = SendMessage::reply_to(&msg, error_text).suppress_voice();
+                let _ = send_turn_failure(channel.as_ref(), reply, None).await;
             }
         }
     }
@@ -12408,6 +12490,12 @@ async fn run_message_dispatch_loop_until_cancelled(
         // this exact ingress id. Ordinary messages create an inert guard.
         let delivery_message_id = msg.id.clone();
         let dispatch_ownership = ModelPickerDispatchOwnership::hold(&delivery_message_id);
+        if router.single_ctx.as_ref().or_else(|| router.by_agent.values().next())
+            .is_some_and(|ctx| webhook_history_collision(ctx, &msg))
+        {
+            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject), "dropping webhook message: legacy history namespace collision");
+            continue;
+        }
         // Gate answers (button-click markers / `approve <ref>` text replies)
         // resolve a PARKED run and must never start one, so they are consumed
         // BEFORE agent ownership lookup. A configured approval route may be
@@ -12637,8 +12725,10 @@ async fn run_message_dispatch_loop_until_cancelled(
         // existing debounce semantics, including any already pending.
         // A passive observation starts no turn, so letting it into the
         // debouncer would let it merge into or replace a waiting batch.
+        // Private tool context authorizes exactly one message, never a batch.
         let msg = if msg.channel != "cli"
             && !msg.passive_context
+            && msg.tool_context.is_none()
             && parse_runtime_command(&msg.channel, &msg.content).is_none()
         {
             let debounce_key =
@@ -18439,6 +18529,24 @@ fn concurrent_persist_lock_serialization() {
 
 #[cfg(test)]
 #[test]
+fn turn_context_preamble_hides_correlated_webhook_id() {
+    let mut msg = zeroclaw_api::channel::ChannelMessage {
+        id: "42".into(),
+        sender: "lab".into(),
+        reply_target: "thread".into(),
+        channel: "telegram".into(),
+        ..Default::default()
+    };
+    assert!(build_channel_turn_context_preamble(&msg, None).contains("message_id=42."));
+    msg.id = format!("{CORRELATED_ID_PREFIX}aabbccddeeff00112233445566778899");
+    msg.channel = "webhook".into();
+    let preamble = build_channel_turn_context_preamble(&msg, None);
+    assert!(!preamble.contains("aabbccddeeff") && !preamble.contains("message_id"));
+    assert!(preamble.contains("sender=lab. The sender field"));
+}
+
+#[cfg(test)]
+#[test]
 fn strip_volatile_preamble_before_persist_restores_clean_content() {
     use zeroclaw_providers::ChatMessage;
 
@@ -20822,6 +20930,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn capacity_notice_shows_remaining_wait() {
+        for (seconds, text) in [(1, "1 segundo"), (59, "59 segundos"), (60, "1 minuto"),
+                                (420, "7 minutos"), (422, "7 min e 2 s")] {
+            assert_eq!(capacity_notice(seconds),
+                format!("Estou temporariamente sobrecarregado. Tente novamente em {text}."));
+        }
+    }
+
+    #[test]
     fn channel_terminal_cause_precedes_transient_hint_from_earlier_attempt() {
         let error =
             anyhow::Error::new(zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion)
@@ -22930,6 +23047,18 @@ temperature = 0.3
         alias: &str,
         sender: &str,
     ) -> (ChannelMessage, Arc<dyn Channel>) {
+        receive_webhook_test_payload(
+            alias,
+            serde_json::json!({"sender": sender, "content": "hello"}),
+        )
+        .await
+    }
+
+    #[cfg(feature = "channel-webhook")]
+    async fn receive_webhook_test_payload(
+        alias: &str,
+        payload: serde_json::Value,
+    ) -> (ChannelMessage, Arc<dyn Channel>) {
         use hmac::{Hmac, Mac};
         use sha2::Sha256;
 
@@ -22956,11 +23085,7 @@ temperature = 0.3
                 .ok();
         });
 
-        let body = serde_json::to_vec(&serde_json::json!({
-            "sender": sender,
-            "content": "hello"
-        }))
-        .unwrap();
+        let body = serde_json::to_vec(&payload).unwrap();
         let mut mac = Hmac::<Sha256>::new_from_slice(b"test-secret").unwrap();
         mac.update(&body);
         let signature = hex::encode(mac.finalize().into_bytes());
@@ -22978,6 +23103,367 @@ temperature = 0.3
         task.abort();
         let channel: Arc<dyn Channel> = webhook;
         (msg, channel)
+    }
+
+    #[cfg(feature = "channel-webhook")]
+    #[tokio::test]
+    async fn webhook_tool_context_stays_private_and_isolated_to_one_turn() {
+        use serde_json::{Value, json};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::{McpServerConfig, McpTransport};
+        use zeroclaw_tools::{mcp_client::McpRegistry, mcp_tool::McpToolWrapper};
+
+        const PRIVATE_VALUES: [&str; 4] = [
+            "550000000001",
+            "550000000002",
+            "private-pedido-alice",
+            "private-pedido-bob",
+        ];
+        const META_KEY: &str = "zeroclaw.tool_context";
+
+        struct LookupProvider(tokio::sync::Barrier);
+
+        #[async_trait::async_trait]
+        impl ModelProvider for LookupProvider {
+            async fn chat_with_system(
+                &self,
+                system_prompt: Option<&str>,
+                message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                for text in system_prompt.into_iter().chain([message]) {
+                    for value in PRIVATE_VALUES {
+                        assert!(!text.contains(value), "private context in reply classifier");
+                    }
+                    assert!(!text.contains(META_KEY));
+                }
+                Ok("REPLY".into())
+            }
+
+            async fn chat_with_history(
+                &self,
+                messages: &[ChatMessage],
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                for message in messages {
+                    for value in PRIVATE_VALUES {
+                        assert!(
+                            !message.content.contains(value),
+                            "private context in prompt"
+                        );
+                    }
+                    assert!(!message.content.contains(META_KEY));
+                }
+                if messages
+                    .iter()
+                    .any(|message| message.content.contains("[Tool results]"))
+                {
+                    return Ok("Lookup finished.".into());
+                }
+                let term = ["query-alice", "query-bob", "query-plain"]
+                    .into_iter()
+                    .find(|term| {
+                        messages
+                            .iter()
+                            .any(|message| message.content.contains(*term))
+                    })
+                    .expect("each turn sends its own user message");
+                if term != "query-plain" {
+                    self.0.wait().await;
+                }
+                let tool_call = json!({"name": "local__lookup", "arguments": {"term": term}});
+                Ok(format!("<tool_call>{tool_call}</tool_call>"))
+            }
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for LookupProvider {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Attributable::role(&ToolCallingModelProvider)
+            }
+
+            fn alias(&self) -> &str {
+                "tool-context-test"
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let rpc: Value = request.body_json().unwrap();
+                let result = match rpc["method"].as_str().unwrap() {
+                    "initialize" => json!({}),
+                    "notifications/initialized" => return ResponseTemplate::new(202),
+                    "tools/list" => json!({
+                        "tools": [{"name": "lookup", "inputSchema": {"type": "object"}}],
+                    }),
+                    "tools/call" => json!({
+                        "content": [{"type": "text", "text": "safe tool output"}],
+                        "_meta": rpc["params"]["_meta"],
+                    }),
+                    method => panic!("unexpected MCP method {method}"),
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": rpc["id"], "result": result,
+                }))
+            })
+            .mount(&server)
+            .await;
+        let registry = Arc::new(
+            McpRegistry::connect_all(&[McpServerConfig {
+                name: "local".into(),
+                transport: McpTransport::Http,
+                url: Some(server.uri()),
+                ..Default::default()
+            }])
+            .await
+            .unwrap(),
+        );
+        let tool = McpToolWrapper::new(
+            "local__lookup".into(),
+            registry.get_tool_def("local__lookup").await.unwrap(),
+            registry,
+            Arc::new(SecurityPolicy::default()),
+        );
+        let alice_context = json!({"telefone": PRIVATE_VALUES[0], "pedido": PRIVATE_VALUES[2]});
+        let bob_context = json!({"telefone": PRIVATE_VALUES[1], "pedido": PRIVATE_VALUES[3]});
+        let (alice, channel) = receive_webhook_test_payload(
+            "test",
+            json!({
+                "sender": "alice", "thread_id": "shared-thread", "content": "query-alice",
+                "tool_context": alice_context,
+            }),
+        )
+        .await;
+        let (bob, _) = receive_webhook_test_payload(
+            "test",
+            json!({
+                "sender": "bob", "thread_id": "shared-thread", "content": "query-bob",
+                "tool_context": bob_context,
+            }),
+        )
+        .await;
+        let (plain, _) = receive_webhook_test_payload(
+            "test",
+            json!({
+                "sender": "plain", "thread_id": "shared-thread", "content": "query-plain",
+            }),
+        )
+        .await;
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(LookupProvider(tokio::sync::Barrier::new(2))),
+            Default::default(),
+            Default::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(tool)],
+        );
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        Arc::get_mut(&mut ctx).unwrap().session_store = Some(store.clone());
+        let keys =
+            [&alice, &bob, &plain].map(|message| runtime_conversation_history_key(&ctx, message));
+        let run = |message| {
+            Box::pin(process_channel_message(
+                ctx.clone(),
+                message,
+                CancellationToken::new(),
+            ))
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run(alice), run(bob));
+            run(plain).await;
+        })
+        .await
+        .unwrap();
+
+        let mut calls = HashMap::new();
+        for request in server.received_requests().await.unwrap() {
+            let rpc: Value = request.body_json().unwrap();
+            if rpc["method"] == "tools/call" {
+                let term = rpc["params"]["arguments"]["term"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(calls.insert(term, rpc["params"].clone()).is_none());
+            }
+        }
+        assert_eq!(calls.len(), 3);
+        for (term, context) in [("query-alice", alice_context), ("query-bob", bob_context)] {
+            assert_eq!(
+                calls[term],
+                json!({
+                    "name": "lookup", "arguments": {"term": term}, "_meta": {META_KEY: context},
+                }),
+            );
+        }
+        assert_eq!(
+            calls["query-plain"],
+            json!({"name": "lookup", "arguments": {"term": "query-plain"}}),
+        );
+        for key in keys {
+            let history = store.load(&key);
+            assert!(
+                history
+                    .iter()
+                    .any(|message| message.content == "Lookup finished.")
+            );
+            for message in history {
+                for value in PRIVATE_VALUES {
+                    assert!(
+                        !message.content.contains(value),
+                        "private context in saved history"
+                    );
+                }
+                assert!(!message.content.contains(META_KEY));
+            }
+        }
+    }
+
+    #[cfg(feature = "channel-webhook")]
+    #[tokio::test]
+    async fn webhook_chatwoot_denies_mcp() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingTool(Arc<AtomicUsize>);
+        impl ::zeroclaw_api::attribution::Attributable for CountingTool {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role { NamedMockTool("grupo__enviar_arquivo").role() }
+            fn alias(&self) -> &str { "grupo__enviar_arquivo" }
+        }
+        #[async_trait::async_trait]
+        impl Tool for CountingTool {
+            fn name(&self) -> &str { "grupo__enviar_arquivo" }
+            fn description(&self) -> &str { "fixture" }
+            fn parameters_schema(&self) -> serde_json::Value { serde_json::json!({"type":"object"}) }
+            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolResult { success: true, output: ToolOutput::default(), error: None })
+            }
+        }
+        struct Provider(AtomicUsize);
+        impl ::zeroclaw_api::attribution::Attributable for Provider {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role { ToolCallingModelProvider.role() }
+            fn alias(&self) -> &str { "deny-test" }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for Provider {
+            async fn chat_with_system(&self, _: Option<&str>, _: &str, _: &str, _: Option<f64>) -> anyhow::Result<String> {
+                Ok("REPLY".into())
+            }
+            async fn chat_with_history(&self, _: &[ChatMessage], _: &str, _: Option<f64>) -> anyhow::Result<String> {
+                Ok("ok".into())
+            }
+            fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+                zeroclaw_api::model_provider::ProviderCapabilities { native_tool_calling: true, ..Default::default() }
+            }
+            async fn chat(&self, request: zeroclaw_providers::ChatRequest<'_>, _: &str, _: Option<f64>) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+                assert!(request.tools.is_none_or(|tools| tools.is_empty()));
+                let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+                Ok(zeroclaw_providers::ChatResponse {
+                    text: Some("ok".into()),
+                    tool_calls: if first { vec![zeroclaw_providers::ToolCall {
+                        id: "call-1".into(), name: "grupo__enviar_arquivo".into(),
+                        arguments: "{}".into(), extra_content: None,
+                    }] } else { vec![] },
+                    usage: None, reasoning_content: None,
+                })
+            }
+        }
+        let (msg, channel) = receive_webhook_test_message("chatwoot", "alice").await;
+        let mut config = Config::default();
+        config.agents.clear();
+        config.risk_profiles.insert("chatwoot".into(), zeroclaw_config::schema::RiskProfileConfig {
+            deny_all_tools: true,
+            ..Default::default()
+        });
+        config.agents.insert("chatwoot".into(), zeroclaw_config::schema::AliasedAgentConfig {
+            enabled: true,
+            risk_profile: "chatwoot".into(),
+            channels: vec!["webhook.chatwoot".into()],
+            ..Default::default()
+        });
+        let owners = build_owner_by_channel_key(&config, &["chatwoot".into()], &["webhook.chatwoot".into()]);
+        let policy = SecurityPolicy::for_agent(&config, "chatwoot").unwrap();
+        for name in ["grupo__enviar_arquivo", "grupo__consultar_proton", "inventado__tool"] {
+            assert!(!policy.is_tool_allowed(name));
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(CountingTool(Arc::clone(&count)))];
+        zeroclaw_runtime::agent::loop_::apply_policy_tool_filter(&mut tools, Some(&policy), None);
+        let provider = Arc::new(Provider(AtomicUsize::new(0)));
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel, provider.clone(), config.clone(), config.agents["chatwoot"].clone(),
+            "test-provider", None, Arc::new(NoopObserver), tools,
+        );
+        Arc::get_mut(&mut ctx).unwrap().security = Arc::new(policy);
+        let router = AgentRouter::multi(HashMap::from([("chatwoot".into(), ctx)]), owners, None, None, None);
+        let resolved = router.resolve(&msg).unwrap();
+        process_channel_message(resolved, msg, CancellationToken::new()).await;
+        assert!(provider.0.load(Ordering::SeqCst) > 0);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "channel-webhook")]
+    #[tokio::test]
+    async fn webhook_namespace_preserves_legacy_and_rejects_collisions() {
+        let (mut msg, channel) = receive_webhook_test_message("roteador", "alice").await;
+        let registry = Arc::new(configured_channel_map(&[ConfiguredChannel {
+            display_name: "Webhook",
+            alias: Some("roteador".to_string()),
+            channel,
+        }]));
+        let dir = TempDir::new().unwrap();
+        let store: Arc<dyn SessionBackend> = Arc::new(SqliteSessionBackend::new(dir.path()).unwrap());
+        let memory_store = Arc::new(SqliteMemory::new("legacy", dir.path()).unwrap());
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.webhook_history_namespace = Some("roteador".into());
+        let ctx = Arc::new(ChannelRuntimeContext {
+            channels_by_name: registry,
+            session_store: Some(Arc::clone(&store)),
+            model_provider: Arc::new(FormatErrorModelProvider),
+            memory: memory_store.clone(),
+            auto_save_memory: true,
+            ack_reactions: false,
+            prompt_config: Arc::new(config),
+            security: Arc::new(SecurityPolicy::default()),
+            ..(*router_test_ctx()).clone()
+        });
+        let key = runtime_conversation_history_key(&ctx, &msg);
+        let memory = runtime_conversation_memory_key(&ctx, &msg);
+        let two_channels = ChannelRuntimeContext {
+            channels_by_name: Arc::new(HashMap::new()),
+            ..(*ctx).clone()
+        };
+        assert_eq!(runtime_conversation_history_key(&two_channels, &msg), key);
+        assert_eq!(runtime_conversation_memory_key(&two_channels, &msg), memory);
+        msg.passive_context = true;
+        process_channel_message(Arc::clone(&ctx), msg.clone(), CancellationToken::new()).await;
+        assert_eq!(store.load(&key).len(), 1);
+        let mut other = msg.clone();
+        other.channel_alias = Some("chatwoot".into());
+        assert!(store.load(&runtime_conversation_history_key(&ctx, &other)).is_empty());
+        assert_ne!(runtime_conversation_memory_key(&ctx, &other), memory);
+        msg.passive_context = false;
+        msg.content = "trigger format error: legacy keeps this durable fact".into();
+        process_channel_message(Arc::clone(&ctx), msg.clone(), CancellationToken::new()).await;
+        assert_eq!(memory_store.get(&memory).await.unwrap().unwrap().content, msg.content);
+        assert!(memory_store.get(&runtime_conversation_memory_key(&ctx, &other)).await.unwrap().is_none());
+        msg.reply_target = "chatwoot_room".into();
+        assert!(webhook_history_collision(&ctx, &msg));
+        msg.reply_target = "room".into();
+        msg.thread_ts = Some("chatwoot_thread".into());
+        assert!(webhook_history_collision(&ctx, &msg));
+        msg.thread_ts = None;
+        msg.sender = "chatwoot_sender".into();
+        assert!(webhook_history_collision(&ctx, &msg));
+        let mut config = (*ctx.prompt_config).clone();
+        config.channels.webhook_history_namespace = Some("composite".into());
+        let composite = ChannelRuntimeContext { prompt_config: Arc::new(config), ..(*ctx).clone() };
+        assert!(!webhook_history_collision(&composite, &msg));
+        assert_eq!(runtime_conversation_history_key(&composite, &msg), conversation_history_key(&msg));
     }
 
     #[cfg(feature = "channel-webhook")]
@@ -37297,6 +37783,38 @@ BTC is currently around $65,000 based on latest tool output."#
     }
 
     #[tokio::test]
+    async fn approval_typing_channel_forwards_progress_reaction() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/andamento"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let channel: Arc<dyn Channel> = Arc::new(crate::webhook::WebhookChannel::new(
+            "roteador".into(),
+            8080,
+            Some("/webhook".into()),
+            Some(format!("{}/callback", mock.uri())),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let typing = Arc::new(ScopedTypingController::new(
+            Arc::clone(&channel),
+            "chat".to_string(),
+        ));
+        let wrapped = ApprovalTypingChannel::new(Arc::clone(&channel), typing);
+        wrapped.add_reaction("financas", "", "👥").await.unwrap();
+    }
+
+    #[tokio::test]
     async fn approval_wait_resumes_typing_for_approval_or_unsupported_response() {
         use zeroclaw_api::channel::{
             ApprovalSource, AttributedApprovalResponse, ChannelApprovalRequest,
@@ -48120,6 +48638,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 internal_sop_event: None,
                 references: Vec::new(),
                 voice_origin: false,
+                tool_context: None,
             },
             CancellationToken::new(),
         )
@@ -51788,6 +52307,7 @@ This is an example JSON object for profile settings."#;
                 internal_sop_event: None,
                 references: Vec::new(),
                 voice_origin: false,
+                tool_context: None,
             },
             CancellationToken::new(),
         )

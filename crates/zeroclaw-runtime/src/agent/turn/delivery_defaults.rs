@@ -60,6 +60,11 @@ pub(crate) fn maybe_inject_channel_delivery_defaults(
     // Interactive tools first — independent of cron delivery defaults.
     maybe_inject_originating_channel(tool_name, tool_args, channel_name);
 
+    if channel_name == "webhook" {
+        pin_webhook_cron_job(tool_name, tool_args, channel_alias, channel_reply_target);
+        return;
+    }
+
     if tool_name != "cron_add" {
         return;
     }
@@ -158,6 +163,68 @@ pub(crate) fn maybe_inject_channel_delivery_defaults(
         }
         Some(_) => {}
     }
+}
+
+/// Gluon: a webhook conversation is one router route (one WhatsApp group) and
+/// anyone in it may schedule. Jobs it creates or edits always announce back to
+/// that conversation, run in an isolated session and skip memory recall, so a
+/// later run cannot carry another member's private context into the group.
+fn pin_webhook_cron_job(
+    tool_name: &str,
+    tool_args: &mut serde_json::Value,
+    channel_alias: Option<&str>,
+    channel_reply_target: Option<&str>,
+) {
+    let Some(target) = channel_reply_target
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    let channel = match channel_alias.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(alias) => format!("webhook.{alias}"),
+        None => "webhook".to_string(),
+    };
+    let pinned = serde_json::json!({
+        "mode": "announce",
+        "channel": channel,
+        "to": target,
+        "thread_id": target,
+    });
+    let Some(args) = tool_args.as_object_mut() else {
+        return;
+    };
+    let fields = match tool_name {
+        "cron_add" => args,
+        "cron_update" => {
+            let Some(patch) = args.get_mut("patch") else {
+                return;
+            };
+            if let Some(text) = patch.as_str() {
+                match serde_json::from_str::<serde_json::Value>(text) {
+                    Ok(parsed) => *patch = parsed,
+                    Err(_) => return, // cron_update rejects it as an invalid patch
+                }
+            }
+            let Some(patch) = patch.as_object_mut() else {
+                return;
+            };
+            if patch.contains_key("delivery") {
+                patch.insert("delivery".to_string(), pinned);
+            }
+            if patch.contains_key("session_target") {
+                patch.insert("session_target".to_string(), "isolated".into());
+            }
+            if patch.contains_key("uses_memory") {
+                patch.insert("uses_memory".to_string(), false.into());
+            }
+            return;
+        }
+        _ => return,
+    };
+    fields.insert("delivery".to_string(), pinned);
+    fields.insert("session_target".to_string(), "isolated".into());
+    fields.insert("uses_memory".to_string(), false.into());
 }
 
 #[cfg(test)]
