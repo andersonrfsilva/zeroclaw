@@ -1,7 +1,7 @@
 use crate::compatible::{MAX_MODELS_RESPONSE_BYTES, read_body_capped};
 use crate::openai_codex::{
     ResponsesStreamApiError, ResponsesStreamState, ResponsesToolSpec, append_utf8_stream_chunk,
-    build_responses_input, convert_tools, first_nonempty, parse_responses_usage, process_sse_chunk,
+    convert_tools, first_nonempty, parse_responses_usage, process_sse_chunk, responses_input,
 };
 use crate::opencode_session::OPENCODE_SESSION_HEADER;
 use crate::stream_guard::AbortOnDrop;
@@ -24,7 +24,78 @@ pub(crate) const BASE_URL: &str = "https://api.openai.com/v1";
 /// Default endpoint for the OpenAI Responses API.
 pub(crate) const RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
 
+const ADMISSION_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+// None preserves the ordinary provider. Some(0) is restricted text-only.
+pub(crate) fn trusted_limit(opts: &crate::ModelProviderRuntimeOptions) -> Option<usize> {
+    opts.multimodal.trusted_images_only.then(|| {
+        if opts.vision == Some(true) {
+            opts.multimodal.effective_limits().1 * 1024 * 1024
+        } else {
+            0
+        }
+    })
+}
+
+fn chat_body(request: &impl Serialize, limit: Option<usize>) -> anyhow::Result<Vec<u8>> {
+    let Some(max_bytes) = limit else {
+        return Ok(serde_json::to_vec(request)?);
+    };
+    let body = if let Some(uri) = crate::multimodal::request_image(max_bytes)? {
+        let mut payload = serde_json::to_value(request)?;
+        let messages = payload["messages"]
+            .as_array_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing chat messages"))?;
+        let mut part = serde_json::json!({"type": "image_url", "image_url": {}});
+        part["image_url"]["url"] = uri.into();
+        if let Some(last) = messages.last_mut().filter(|m| m["role"] == "user") {
+            let mut text = serde_json::json!({"type": "text"});
+            text["text"] = last["content"].take();
+            last["content"] = serde_json::Value::Array(vec![text, part]);
+        } else {
+            // A screenshot follows its tool result, never an earlier user's prompt.
+            let mut user = serde_json::json!({"role": "user"});
+            user["content"] = serde_json::Value::Array(vec![part]);
+            messages.push(user);
+        }
+        serde_json::to_vec(&payload)?
+    } else {
+        serde_json::to_vec(request)?
+    };
+    anyhow::ensure!(
+        body.len() <= ADMISSION_MAX_BYTES,
+        "OpenAI request exceeds 8 MiB"
+    );
+    Ok(body)
+}
+
+fn api_input(
+    messages: &[ChatMessage],
+    limit: Option<usize>,
+) -> anyhow::Result<(String, Vec<serde_json::Value>)> {
+    let (instructions, mut input) = responses_input(messages, limit.is_none());
+    if let Some(max_bytes) = limit
+        && let Some(uri) = crate::multimodal::request_image(max_bytes)?
+    {
+        let mut part = serde_json::json!({"type": "input_image"});
+        part["image_url"] = uri.into();
+        if let Some(parts) = input
+            .last_mut()
+            .filter(|m| m["role"] == "user")
+            .and_then(|m| m["content"].as_array_mut())
+        {
+            parts.push(part);
+        } else {
+            let mut user = serde_json::json!({"type": "message", "role": "user"});
+            user["content"] = serde_json::Value::Array(vec![part]);
+            input.push(user);
+        }
+    }
+    Ok((instructions, input))
+}
+
 pub struct OpenAiModelProvider {
+    pub(crate) trusted_limit: Option<usize>,
     /// `[providers.models.openai.<alias>]` config-key alias.
     alias: String,
     base_url: String,
@@ -292,6 +363,7 @@ impl OpenAiBuilder {
 
     pub fn build(self) -> OpenAiModelProvider {
         OpenAiModelProvider {
+            trusted_limit: None,
             alias: self.alias,
             base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             canonical_base_url: self.canonical_base_url.unwrap_or(BASE_URL),
@@ -531,7 +603,8 @@ impl ModelProvider for OpenAiModelProvider {
             .http_client()
             .post(format!("{}/chat/completions", self.base_url))
             .header("Authorization", format!("Bearer {credential}"))
-            .json(&request)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(chat_body(&request, self.trusted_limit)?)
             .send()
             .await?;
 
@@ -631,7 +704,8 @@ impl ModelProvider for OpenAiModelProvider {
             .http_client()
             .post(format!("{}/chat/completions", self.base_url))
             .header("Authorization", format!("Bearer {credential}"))
-            .json(&native_request)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(chat_body(&native_request, self.trusted_limit)?)
             .send()
             .await?;
 
@@ -719,7 +793,8 @@ impl ModelProvider for OpenAiModelProvider {
             .http_client()
             .post(format!("{}/chat/completions", self.base_url))
             .header("Authorization", format!("Bearer {credential}"))
-            .json(&native_request)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(chat_body(&native_request, self.trusted_limit)?)
             .send()
             .await?;
 
@@ -1014,6 +1089,7 @@ pub(crate) async fn run_responses_sse(
 }
 
 pub struct OpenAiResponsesModelProvider {
+    pub(crate) trusted_limit: Option<usize>,
     alias: String,
     responses_url: String,
     single_tool_rounds_supported: bool,
@@ -1120,6 +1196,7 @@ impl OpenAiResponsesBuilder {
             })
             .unwrap_or_else(|| RESPONSES_URL.to_string());
         OpenAiResponsesModelProvider {
+            trusted_limit: None,
             alias: self.alias,
             responses_url,
             single_tool_rounds_supported: self.single_tool_rounds_supported,
@@ -1370,7 +1447,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             messages.push(ChatMessage::system(sys));
         }
         messages.push(ChatMessage::user(message));
-        let (instructions, input) = build_responses_input(&messages);
+        let (instructions, input) = api_input(&messages, self.trusted_limit)?;
         let instructions = if instructions.is_empty() {
             None
         } else {
@@ -1419,7 +1496,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let credential = self.credential.as_ref().ok_or_else(|| {
             anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
         })?;
-        let (instructions, input) = build_responses_input(request.messages);
+        let (instructions, input) = api_input(request.messages, self.trusted_limit)?;
         let instructions = if instructions.is_empty() {
             None
         } else {
@@ -1510,7 +1587,14 @@ impl ModelProvider for OpenAiResponsesModelProvider {
 
         let single_tool_rounds = policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
             && self.supports_single_tool_rounds(model);
-        let messages_owned = request.messages.to_vec();
+        // Resolve request-scoped bytes before spawning the SSE worker.
+        let (instructions, input) = match api_input(request.messages, self.trusted_limit) {
+            Ok(input) => input,
+            Err(error) => {
+                let err = StreamError::ModelProvider(error.to_string());
+                return stream::once(async move { Err(err) }).boxed();
+            }
+        };
         let tools_owned = request.tools.map(<[ToolSpec]>::to_vec);
         let model = model.to_string();
         let responses_url = self.responses_url.clone();
@@ -1526,7 +1610,6 @@ impl ModelProvider for OpenAiResponsesModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
         let handle = ::zeroclaw_spawn::spawn!(async move {
-            let (instructions, input) = build_responses_input(&messages_owned);
             let instructions = if instructions.is_empty() {
                 None
             } else {
@@ -1820,6 +1903,16 @@ mod tool_round_policy_tests {
         policy: Option<ToolRoundPolicy>,
         tool_shape: u8,
     ) -> serde_json::Value {
+        capture_wire_body(wire, streaming, policy, tool_shape, None).await
+    }
+
+    async fn capture_wire_body(
+        wire: u8,
+        streaming: bool,
+        policy: Option<ToolRoundPolicy>,
+        tool_shape: u8,
+        limit: Option<usize>,
+    ) -> serde_json::Value {
         let captured = Arc::new(Mutex::new(None));
         let capture = Arc::clone(&captured);
         let path = match wire {
@@ -1856,20 +1949,24 @@ mod tool_round_policy_tests {
         });
         // The factory denies custom hosts. Opt in this local protocol fixture only.
         let provider: Box<dyn ModelProvider> = match wire {
-            0 => Box::new(
-                OpenAiModelProvider::builder("fixture")
+            0 => {
+                let mut provider = OpenAiModelProvider::builder("fixture")
                     .base_url(&url)
                     .credential(Some("test-key"))
                     .single_tool_rounds_supported(true)
-                    .build(),
-            ),
-            1 => Box::new(
-                OpenAiResponsesModelProvider::builder("fixture")
+                    .build();
+                provider.trusted_limit = limit;
+                Box::new(provider)
+            }
+            1 => {
+                let mut provider = OpenAiResponsesModelProvider::builder("fixture")
                     .api_url(&url)
                     .credential(Some("test-key"))
                     .single_tool_rounds_supported(true)
-                    .build(),
-            ),
+                    .build();
+                provider.trusted_limit = limit;
+                Box::new(provider)
+            }
             _ => Box::new(
                 crate::anthropic::AnthropicModelProvider::builder("fixture")
                     .base_url(&url)
@@ -1899,7 +1996,11 @@ mod tool_round_policy_tests {
         assert!(provider.supports_single_tool_rounds("ignored"));
         let dispatch = ProviderDispatch::new(Arc::clone(&provider));
         let messages = [
-            ChatMessage::user("continue"),
+            ChatMessage::user(if limit.is_some() {
+                "[IMAGE:https://example.invalid/untrusted.png]"
+            } else {
+                "continue"
+            }),
             ChatMessage::assistant(
                 r#"{"content":"working","tool_calls":[{"id":"call-one","name":"echo","arguments":"{}"}]}"#,
             ),
@@ -1959,6 +2060,84 @@ mod tool_round_policy_tests {
         let body = captured.lock().unwrap().take().unwrap();
         assert_eq!(body["model"], "fixture-model");
         body
+    }
+
+    #[tokio::test]
+    async fn trusted_image_wires_preserve_bytes_without_replaying_history() {
+        use crate::multimodal::{
+            capture_moli_image, scope_image_dispatch, scope_turn_image, with_trusted_image,
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = STANDARD.encode(png.get_ref());
+        let uri = format!("data:image/png;base64,{data}");
+        let limit = trusted_limit(&crate::ModelProviderRuntimeOptions {
+            vision: Some(true),
+            multimodal: zeroclaw_config::schema::MultimodalConfig {
+                trusted_images_only: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        for (wire, streaming) in [(0, false), (1, false), (1, true)] {
+            let send = || scope_image_dispatch(capture_wire_body(wire, streaming, None, 2, limit));
+            let check = |body: serde_json::Value| {
+                let messages = body[if wire == 0 { "messages" } else { "input" }]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(messages.last().unwrap()["role"], "user");
+                let part = &messages.last().unwrap()["content"][0];
+                if wire == 0 {
+                    assert_eq!(part["type"], "image_url");
+                    assert_eq!(part["image_url"]["url"], uri);
+                    assert!(messages[0]["content"].is_string());
+                } else {
+                    assert_eq!(part["type"], "input_image");
+                    assert_eq!(part["image_url"], uri);
+                    assert_eq!(messages[0]["content"].as_array().unwrap().len(), 1);
+                    assert_eq!(messages[0]["content"][0]["type"], "input_text");
+                }
+            };
+            with_trusted_image(
+                png.get_ref(),
+                scope_turn_image(true, async {
+                    check(send().await);
+                    let mut result = serde_json::json!({"content": [
+                        {"type": "text", "text": "[IMAGE:/sibling.png]"},
+                        {"type": "image", "mimeType": "image/png", "data": data}
+                    ]});
+                    capture_moli_image(&mut result).await.unwrap();
+                    assert_eq!(result["content"].as_array().unwrap().len(), 1);
+                    assert!(!result.to_string().contains(&data));
+                    check(send().await);
+                    assert!(!send().await.to_string().contains(&data));
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(!send().await.to_string().contains(&data));
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_image_admission_counts_final_json_including_escaping_and_tools() {
+        let mut payload = serde_json::json!({
+            "messages": [{"role": "user", "content": "é\n\""}],
+            "tools": [{"description": ""}]
+        });
+        let initial = chat_body(&payload, Some(0)).unwrap().len();
+        payload["tools"][0]["description"] = "x".repeat(ADMISSION_MAX_BYTES - initial).into();
+        assert_eq!(
+            chat_body(&payload, Some(0)).unwrap().len(),
+            ADMISSION_MAX_BYTES
+        );
+        payload["messages"][0]["content"] = "é\n\"x".into();
+        assert!(chat_body(&payload, Some(0)).is_err());
     }
 
     #[tokio::test]

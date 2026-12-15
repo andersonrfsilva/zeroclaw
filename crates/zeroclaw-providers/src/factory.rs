@@ -416,7 +416,9 @@ fn build_responses_provider_if_requested(
     if !opts.extra_headers.is_empty() {
         builder = builder.extra_headers(opts.extra_headers.clone());
     }
-    Some(Box::new(builder.build()))
+    let mut provider = builder.build();
+    provider.trusted_limit = crate::openai::trusted_limit(opts);
+    Some(Box::new(provider))
 }
 
 pub(crate) fn build_kimi_code_compat(
@@ -1312,7 +1314,9 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
         if let Some(mt) = opts.provider_max_tokens {
             b = b.max_tokens(Some(mt));
         }
-        Ok(Box::new(b.build()))
+        let mut provider = b.build();
+        provider.trusted_limit = crate::openai::trusted_limit(opts);
+        Ok(Box::new(provider))
     }
 
     fn fallback_auth_ready(&self, key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {

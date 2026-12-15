@@ -7254,6 +7254,9 @@ impl Default for PipelineConfig {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "multimodal"]
 pub struct MultimodalConfig {
+    /// Accept only request-scoped image bytes, never references in chat or tool text.
+    #[serde(default)]
+    pub trusted_images_only: bool,
     /// Maximum number of image attachments accepted per request.
     ///
     /// Caps the total number of `[IMAGE:...]` markers that survive into the
@@ -7340,6 +7343,7 @@ impl MultimodalConfig {
 impl Default for MultimodalConfig {
     fn default() -> Self {
         Self {
+            trusted_images_only: false,
             max_images: default_multimodal_max_images(),
             max_image_size_mb: default_multimodal_max_image_size_mb(),
             max_image_turns: 0,

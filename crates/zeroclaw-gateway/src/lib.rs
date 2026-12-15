@@ -1,3 +1,4 @@
+#![cfg_attr(test, recursion_limit = "256")]
 #![allow(
     clippy::to_string_in_format_args,
     clippy::useless_format,
@@ -33,6 +34,7 @@ pub mod api_webauthn;
 pub mod api_webhook;
 pub mod auth_rate_limit;
 pub mod canvas;
+mod gowa;
 pub mod node_tool;
 pub mod nodes;
 pub mod openapi;
@@ -2754,6 +2756,9 @@ pub async fn run_gateway_with_plugin_webhooks(
             Duration::from_secs(gateway_request_timeout_secs(&config.gateway)),
         ));
     let inner = inner.merge(upload_router);
+    let tasks = ServeTasks::default();
+    let _cancel_on_drop = ServeTasksGuard::new(tasks.clone());
+    let inner = inner.merge(gowa::router(&state, actual_addr, &tasks, shutdown_rx.clone())?);
 
     // Manual cron-trigger and A2A task routes live on their own sub-router so
     // they can opt out of the 30s gateway-wide TimeoutLayer. Both run a
@@ -2828,8 +2833,6 @@ pub async fn run_gateway_with_plugin_webhooks(
     // the stop no request reaches this gateway's router. Its tasks are in
     // `tasks`, so the stop also cancels whatever outlasts the drain.
     let mut app = app.into_make_service_with_connect_info::<SocketAddr>();
-    let tasks = ServeTasks::default();
-    let _cancel_on_drop = ServeTasksGuard::new(tasks.clone());
     let admission = Admission {
         stopping: shutdown_rx.clone(),
         tasks: tasks.clone(),

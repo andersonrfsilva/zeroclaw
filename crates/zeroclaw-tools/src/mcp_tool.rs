@@ -94,7 +94,10 @@ impl Tool for McpToolWrapper {
             other => other,
         };
         match self.registry.call_tool(&self.prefixed_name, args).await {
-            Ok(result) => {
+            Ok(mut result) => {
+                if self.prefixed_name == "moli__read_page" {
+                    zeroclaw_providers::multimodal::capture_moli_image(&mut result).await?;
+                }
                 match format_mcp_tool_result_for_model(result, &self.security.workspace_dir) {
                     Ok((output, attachments)) => {
                         let mut tool_output = ToolOutput::text(output);

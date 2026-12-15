@@ -1603,13 +1603,19 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     subject: InitialIngressSubject<'a>,
     reported_usage: Option<ReportedRequestUsage>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
-    run_tool_call_loop_impl(p, Some(subject), reported_usage)
+    zeroclaw_providers::multimodal::scope_turn_image(
+        p.exec.multimodal_config.trusted_images_only,
+        run_tool_call_loop_impl(p, Some(subject), reported_usage),
+    )
 }
 
 pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> impl std::future::Future<Output = Result<String>> + '_ {
-    run_tool_call_loop_impl(p, None, None)
+    zeroclaw_providers::multimodal::scope_turn_image(
+        p.exec.multimodal_config.trusted_images_only,
+        run_tool_call_loop_impl(p, None, None),
+    )
 }
 
 async fn run_tool_call_loop_impl<'a>(
@@ -2735,7 +2741,7 @@ async fn run_tool_call_loop_impl<'a>(
             streamed_protocol_suppressed,
             streamed_visible_text,
             image_recovery_succeeded,
-        } = call_provider(
+        } = zeroclaw_providers::multimodal::scope_image_dispatch(call_provider(
             &ctx,
             active_model_provider,
             active_model_provider_name,
@@ -2754,7 +2760,7 @@ async fn run_tool_call_loop_impl<'a>(
             policy,
             iteration,
             use_native_tools.then_some(iteration_tool_specs.tool_specs.as_slice()),
-        )
+        ))
         .await?;
         let accepted_request_messages = if image_recovery_succeeded {
             image_recovery_messages

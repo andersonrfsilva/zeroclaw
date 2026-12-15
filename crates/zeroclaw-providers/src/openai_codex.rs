@@ -359,6 +359,10 @@ pub(crate) fn build_function_call_item(call: ProviderToolCall) -> Value {
 }
 
 pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Value>) {
+    responses_input(messages, true)
+}
+
+pub(crate) fn responses_input(messages: &[ChatMessage], markers: bool) -> (String, Vec<Value>) {
     let mut system_parts: Vec<&str> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
 
@@ -366,8 +370,11 @@ pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Va
         match msg.role.as_str() {
             "system" => system_parts.push(&msg.content),
             "user" => {
-                let (cleaned_text, image_refs) =
-                    multimodal::parse_user_message_image_refs(&msg.content);
+                let (cleaned_text, image_refs) = if markers {
+                    multimodal::parse_user_message_image_refs(&msg.content)
+                } else {
+                    (msg.content.clone(), Vec::new())
+                };
 
                 let mut content_items = Vec::new();
 
@@ -406,6 +413,7 @@ pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Va
                         .filter(|content| !content.trim().is_empty());
                     let responses_history_items = value
                         .get("reasoning_content")
+                        .filter(|_| markers)
                         .and_then(Value::as_str)
                         .and_then(decode_responses_history_items);
 

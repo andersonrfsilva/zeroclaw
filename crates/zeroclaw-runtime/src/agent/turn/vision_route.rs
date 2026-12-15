@@ -66,6 +66,10 @@ pub(crate) async fn resolve_vision_provider_with_allowed_refs(
     security: Option<&SecurityPolicy>,
     allowed_provider_refs: Option<&std::collections::HashSet<String>>,
 ) -> Result<(Option<ResolvedVisionProvider>, bool)> {
+    if multimodal_config.trusted_images_only {
+        // Even probing whether a marker resolves would expose filesystem state.
+        return Ok((None, false));
+    }
     let image_marker_count = multimodal::count_image_markers(history);
     let latest_user_image_marker_count = multimodal::count_latest_user_image_markers(history);
 

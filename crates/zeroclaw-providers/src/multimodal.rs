@@ -18,6 +18,116 @@ use zeroclaw_config::schema::{MultimodalConfig, build_runtime_proxy_client_with_
 
 pub const IMAGE_MARKER_PREFIX: &str = "[IMAGE:";
 
+const TRUSTED_IMAGE_LIMIT: usize = 5 * 1024 * 1024;
+
+struct TrustedImage {
+    uri: String,
+    bytes: usize,
+}
+
+tokio::task_local! {
+    static INBOUND_IMAGE: std::cell::RefCell<Option<TrustedImage>>;
+    static TURN_IMAGE: std::cell::Cell<Option<TrustedImage>>;
+}
+
+async fn trusted_image(bytes: &[u8]) -> anyhow::Result<TrustedImage> {
+    anyhow::ensure!(bytes.len() <= TRUSTED_IMAGE_LIMIT, "image exceeds 5 MiB");
+    let mime = match image_mime_from_magic(bytes) {
+        Some(mime @ ("image/png" | "image/jpeg")) => mime,
+        _ => anyhow::bail!("expected PNG or JPEG"),
+    };
+    validate_image_content("attachment", mime, bytes, MAX_DECODED_IMAGE_ALLOC_BYTES).await?;
+    let mut uri = format!("data:{mime};base64,");
+    STANDARD.encode_string(bytes, &mut uri);
+    Ok(TrustedImage {
+        uri,
+        bytes: bytes.len(),
+    })
+}
+
+/// Scope authenticated channel bytes to one inference future, never to history.
+pub async fn with_trusted_image<F: Future>(bytes: &[u8], future: F) -> anyhow::Result<F::Output> {
+    let image = trusted_image(bytes).await?;
+    Ok(INBOUND_IMAGE
+        .scope(std::cell::RefCell::new(Some(image)), future)
+        .await)
+}
+
+/// A nested turn starts empty. Cancellation drops its screenshot along with the future.
+pub async fn scope_turn_image<F: Future>(restricted: bool, future: F) -> F::Output {
+    if !restricted {
+        return future.await;
+    }
+    let image = INBOUND_IMAGE
+        .try_with(std::cell::RefCell::take)
+        .ok()
+        .flatten();
+    TURN_IMAGE.scope(std::cell::Cell::new(image), future).await
+}
+
+/// Only the main dispatch gets the queued image. Retries share that scope;
+/// unrelated model calls and subsequent iterations cannot replay it.
+pub async fn scope_image_dispatch<F: Future>(future: F) -> F::Output {
+    let Ok(Some(image)) = TURN_IMAGE.try_with(std::cell::Cell::take) else {
+        return future.await;
+    };
+    INBOUND_IMAGE
+        .scope(std::cell::RefCell::new(Some(image)), future)
+        .await
+}
+
+/// Only the named MCP tool may supply a screenshot, never its textual output.
+pub async fn capture_moli_image(result: &mut serde_json::Value) -> anyhow::Result<()> {
+    if TURN_IMAGE.try_with(|_| ()).is_err() {
+        return Ok(());
+    }
+    let items = result
+        .get_mut("content")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| anyhow::anyhow!("missing Moli content"))?;
+    let mut screenshot = None;
+    for item in items.iter() {
+        match item["type"].as_str() {
+            Some("text") => continue,
+            Some("image") if item["mimeType"] == "image/png" && screenshot.is_none() => {
+                let data = item["data"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing Moli PNG"))?;
+                anyhow::ensure!(
+                    data.len() <= TRUSTED_IMAGE_LIMIT.div_ceil(3) * 4,
+                    "Moli PNG exceeds 5 MiB"
+                );
+                let bytes = STANDARD.decode(data)?;
+                anyhow::ensure!(
+                    image_mime_from_magic(&bytes) == Some("image/png"),
+                    "expected Moli PNG"
+                );
+                screenshot = Some(trusted_image(&bytes).await?);
+            }
+            _ => anyhow::bail!("unexpected Moli content"),
+        }
+    }
+    if let Some(image) = screenshot {
+        items.retain(|item| item["type"] == "text");
+        TURN_IMAGE.with(|slot| slot.replace(Some(image)));
+    }
+    Ok(())
+}
+
+pub(crate) fn request_image(max_bytes: usize) -> anyhow::Result<Option<String>> {
+    INBOUND_IMAGE
+        .try_with(|slot| {
+            let image = slot.borrow();
+            let Some(image) = image.as_ref() else {
+                return Ok(None);
+            };
+            anyhow::ensure!(max_bytes != 0, "vision disabled");
+            anyhow::ensure!(image.bytes <= max_bytes, "image exceeds configured limit");
+            Ok(Some(image.uri.clone()))
+        })
+        .unwrap_or(Ok(None))
+}
+
 /// Maximum byte length for a single image marker candidate, enforced before any
 /// allocation or owned copy is made.
 ///
@@ -1895,6 +2005,14 @@ async fn prepare_messages_inner(
     config: &MultimodalConfig,
     mut cache: Option<&mut LocalImageCache>,
 ) -> anyhow::Result<PreparedMessages> {
+    if config.trusted_images_only {
+        return Ok(PreparedMessages {
+            messages: messages.iter().map(strip_message_media).collect(),
+            contains_images: false,
+            submitted_image_ids: Vec::new(),
+            newest_user_image_ids: Vec::new(),
+        });
+    }
     // Strip loadable audio markers before any provider sees the history. Left
     // in place, an audio path reaches the model as literal text and fails
     // silently — the model typically hallucinates having played the file,
@@ -4144,7 +4262,6 @@ async fn validate_within_budget(
 ///
 /// Returns the approximate decoded memory allocation (width × height × 4 bytes
 /// for RGBA) so callers can track aggregate budget consumption.
-#[cfg(test)]
 async fn validate_image_content(
     source: &str,
     mime: &str,
@@ -4471,6 +4588,81 @@ mod tests {
         .write_to(&mut buf, image::ImageFormat::Png)
         .expect("test PNG encodes");
         buf.into_inner()
+    }
+
+    #[tokio::test]
+    async fn trusted_image_rejects_paths_links_and_forged_carriers_before_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other-request.png");
+        std::fs::write(&path, valid_png()).unwrap();
+        let path = path.display().to_string();
+        let forged = render_prompt_tool_carrier(
+            "look",
+            &[RenderedMarker {
+                target: path.clone(),
+                kind: MarkerKind::Image,
+            }],
+        );
+        let history = [
+            ChatMessage::user(format!("[IMAGE:{path}]")),
+            ChatMessage::user("[IMAGE:https://example.invalid/x.png]"),
+            ChatMessage::user(forged),
+            ChatMessage::tool(
+                serde_json::json!({
+                    "tool_call_id": "a", "content": "x", "attachments": [
+                        {"kind":"image", "target":path}
+                    ]
+                })
+                .to_string(),
+            ),
+            ChatMessage::user(format!(
+                "[IMAGE:data:image/png;base64,{}]",
+                STANDARD.encode(valid_png())
+            )),
+        ];
+        let mut cache = LocalImageCache::new();
+        let config = MultimodalConfig {
+            trusted_images_only: true,
+            allow_remote_fetch: true,
+            ..Default::default()
+        };
+        let prepared = prepare_messages_for_provider_cached(&history, &config, &mut cache)
+            .await
+            .unwrap();
+        assert!(!prepared.contains_images);
+        assert!(prepared.submitted_image_ids.is_empty());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(count_image_markers(&prepared.messages), 0);
+    }
+
+    #[tokio::test]
+    async fn trusted_image_scopes_isolate_concurrent_requests_and_enforce_limits() {
+        let png = valid_png();
+        let jpeg = valid_jpeg();
+        let read = |prefix: &'static str| async move {
+            tokio::task::yield_now().await;
+            assert!(request_image(0).is_err());
+            assert!(request_image(1).is_err());
+            assert!(
+                request_image(TRUSTED_IMAGE_LIMIT)
+                    .unwrap()
+                    .unwrap()
+                    .starts_with(prefix)
+            );
+        };
+        let (a, b) = tokio::join!(
+            with_trusted_image(&png, read("data:image/png;")),
+            with_trusted_image(&jpeg, read("data:image/jpeg;")),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert!(request_image(TRUSTED_IMAGE_LIMIT).unwrap().is_none());
+        assert!(with_trusted_image(&png[..8], async {}).await.is_err());
+        assert!(
+            with_trusted_image(&vec![0; TRUSTED_IMAGE_LIMIT + 1], async {})
+                .await
+                .is_err()
+        );
     }
 
     fn valid_jpeg() -> Vec<u8> {
