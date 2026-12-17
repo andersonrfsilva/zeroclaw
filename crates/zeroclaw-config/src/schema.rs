@@ -3857,6 +3857,12 @@ pub struct ResolvedRuntime {
     /// History retention limit. Structured Agent and legacy loop sessions
     /// interpret this as complete turns; channel caches retain message rows.
     pub max_history_messages: usize,
+    /// Complete-conversation mode from `runtime_profiles.<name>.full_history`:
+    /// no history cap, no proactive or reactive trimming, no provider-side truncation.
+    pub full_history: bool,
+    /// Between-turn summarization threshold for `full_history`, as a fraction
+    /// of the model window. `None` disables it.
+    pub full_history_compact_ratio: Option<f64>,
     /// Optional operator context budget from `runtime_profiles.<name>.max_context_tokens`.
     /// Without an opt-in ratio, `None` preserves the legacy 32,000-token budget.
     /// With a ratio, `Some(n)` clamps the model-relative threshold down to `n`.
@@ -4062,6 +4068,8 @@ impl Default for ResolvedRuntime {
             max_tool_iterations: 10,
             max_execution_tree_iterations: None,
             max_history_messages: 50,
+            full_history: false,
+            full_history_compact_ratio: None,
             max_context_tokens: None,
             model_context_window: 32_000,
             model_context_window_source: ModelContextWindowSource::CompatibilityFallback,
@@ -4691,8 +4699,46 @@ impl Config {
             .and_then(|p| p.max_execution_tree_iterations)
     }
 
+    /// Whether the agent's runtime profile sends the complete conversation on
+    /// every turn until `/new`. Every history and context limit derives from it.
+    #[must_use]
+    pub fn effective_full_history(&self, agent_alias: &str) -> bool {
+        self.runtime_profile_for_agent(agent_alias)
+            .and_then(|p| p.full_history)
+            .unwrap_or(false)
+    }
+
+    /// Between-turn summarization threshold for `full_history`. `None` without
+    /// `full_history` or when the ratio falls outside `(0, 1]`.
+    #[must_use]
+    pub fn effective_full_history_compact_ratio(&self, agent_alias: &str) -> Option<f64> {
+        if !self.effective_full_history(agent_alias) {
+            return None;
+        }
+        self.runtime_profile_for_agent(agent_alias)
+            .and_then(|p| p.full_history_compact_ratio)
+            .filter(|r| *r > 0.0 && *r <= 1.0)
+    }
+
+    /// True when an enabled agent served by `<family>.<alias>` runs in
+    /// `full_history` mode, so the provider wrapper must not truncate history.
+    #[must_use]
+    pub fn model_provider_serves_full_history(&self, family: &str, alias: &str) -> bool {
+        self.agents.iter().any(|(agent_alias, agent)| {
+            agent.enabled
+                && agent
+                    .model_provider
+                    .split_once('.')
+                    .is_some_and(|(f, a)| f == family && a == alias)
+                && self.effective_full_history(agent_alias)
+        })
+    }
+
     #[must_use]
     pub fn effective_max_history_messages(&self, agent_alias: &str) -> usize {
+        if self.effective_full_history(agent_alias) {
+            return usize::MAX;
+        }
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.max_history_messages)
             .unwrap_or(50)
@@ -4712,6 +4758,10 @@ impl Config {
     pub fn effective_max_context_tokens(&self, agent_alias: &str) -> Option<usize> {
         // Optional operator budget from the runtime profile. `None` retains the
         // legacy 32k default unless the model-relative ratio is explicitly set.
+        // `full_history` disables the proactive budget outright.
+        if self.effective_full_history(agent_alias) {
+            return Some(0);
+        }
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.max_context_tokens)
     }
@@ -4965,6 +5015,8 @@ impl Config {
             max_execution_tree_iterations: self
                 .effective_max_execution_tree_iterations(agent_alias),
             max_history_messages: self.effective_max_history_messages(agent_alias),
+            full_history: self.effective_full_history(agent_alias),
+            full_history_compact_ratio: self.effective_full_history_compact_ratio(agent_alias),
             // Absolute operator budget. In opt-in ratio mode it also caps the
             // model-derived threshold (see `effective_context_budget`).
             max_context_tokens: self.effective_max_context_tokens(agent_alias),
@@ -14788,6 +14840,14 @@ pub struct RuntimeProfileConfig {
     /// sessions count complete turns; channel caches count message rows. `None`
     /// inherits the default of 50.
     pub max_history_messages: Option<usize>,
+    /// Send the complete conversation on every turn until `/new`: no history
+    /// cap, no proactive or reactive trimming, no provider-side truncation. A
+    /// request that does not fit the model window fails explicitly.
+    pub full_history: Option<bool>,
+    /// With `full_history`, summarize older history between turns once the
+    /// cached transcript reaches this fraction of the model window. Values
+    /// outside (0, 1] disable it.
+    pub full_history_compact_ratio: Option<f64>,
     /// Maximum estimated tokens before proactive history trimming. `None`
     /// preserves the legacy 32,000-token default when `context_compact_ratio`
     /// is unset. In ratio mode this remains an optional downward cap. Every
@@ -14862,6 +14922,8 @@ impl Default for RuntimeProfileConfig {
             delegation_timeout_secs: None,
             agentic_timeout_secs: None,
             max_history_messages: None,
+            full_history: None,
+            full_history_compact_ratio: None,
             max_context_tokens: None,
             context_compact_ratio: None,
             compact_context: None,
@@ -34792,6 +34854,147 @@ runtime_profile = "long_turn"
         );
         let agent = parsed.resolved_agent_config("default").unwrap();
         assert_eq!(agent.resolved.max_history_messages, 0);
+    }
+
+    #[test]
+    async fn runtime_profile_full_history_overrides_history_and_context_caps() {
+        let raw = r#"
+[runtime_profiles.full]
+max_history_messages = 80
+max_context_tokens = 5000
+full_history = true
+
+[runtime_profiles.capped]
+max_history_messages = 80
+max_context_tokens = 5000
+
+[agents.default]
+runtime_profile = "full"
+
+[agents.capped]
+runtime_profile = "capped"
+"#;
+        let parsed = parse_test_config(raw);
+        assert!(parsed.effective_full_history("default"));
+        assert_eq!(parsed.effective_max_history_messages("default"), usize::MAX);
+        assert_eq!(
+            parsed.effective_structured_max_history_messages("default"),
+            usize::MAX
+        );
+        assert_eq!(parsed.effective_max_context_tokens("default"), Some(0));
+        let agent = parsed.resolved_agent_config("default").unwrap();
+        assert!(agent.resolved.full_history);
+        assert_eq!(agent.resolved.max_history_messages, usize::MAX);
+        assert_eq!(
+            parsed
+                .resolved_context_limits_for_route("default", "", "")
+                .context_token_budget,
+            0
+        );
+
+        assert!(!parsed.effective_full_history("capped"));
+        assert_eq!(parsed.effective_max_history_messages("capped"), 80);
+        assert_eq!(parsed.effective_max_context_tokens("capped"), Some(5000));
+        let capped = parsed.resolved_agent_config("capped").unwrap();
+        assert!(!capped.resolved.full_history);
+        assert_eq!(capped.resolved.full_history_compact_ratio, None);
+        assert_eq!(
+            parsed
+                .resolved_context_limits_for_route("capped", "", "")
+                .context_token_budget,
+            5000
+        );
+    }
+
+    #[test]
+    async fn runtime_profile_full_history_compact_ratio_requires_full_history_and_valid_range() {
+        let raw = r#"
+[runtime_profiles.full]
+full_history = true
+full_history_compact_ratio = 0.8
+
+[runtime_profiles.ratio_only]
+full_history_compact_ratio = 0.8
+
+[runtime_profiles.too_big]
+full_history = true
+full_history_compact_ratio = 1.5
+
+[runtime_profiles.zero]
+full_history = true
+full_history_compact_ratio = 0.0
+
+[agents.default]
+runtime_profile = "full"
+
+[agents.ratio_only]
+runtime_profile = "ratio_only"
+
+[agents.too_big]
+runtime_profile = "too_big"
+
+[agents.zero]
+runtime_profile = "zero"
+"#;
+        let parsed = parse_test_config(raw);
+        assert_eq!(
+            parsed.effective_full_history_compact_ratio("default"),
+            Some(0.8)
+        );
+        assert_eq!(
+            parsed
+                .resolved_agent_config("default")
+                .unwrap()
+                .resolved
+                .full_history_compact_ratio,
+            Some(0.8)
+        );
+        assert_eq!(
+            parsed.effective_full_history_compact_ratio("ratio_only"),
+            None
+        );
+        assert_eq!(parsed.effective_full_history_compact_ratio("too_big"), None);
+        assert_eq!(parsed.effective_full_history_compact_ratio("zero"), None);
+    }
+
+    #[test]
+    async fn model_provider_serves_full_history_matches_enabled_agents_only() {
+        let mut config = Config::default();
+        config.runtime_profiles.insert(
+            "full".to_string(),
+            RuntimeProfileConfig {
+                full_history: Some(true),
+                ..RuntimeProfileConfig::default()
+            },
+        );
+        config.agents.insert(
+            "full_agent".to_string(),
+            AliasedAgentConfig {
+                runtime_profile: "full".into(),
+                model_provider: "anthropic.tenant".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config.agents.insert(
+            "disabled".to_string(),
+            AliasedAgentConfig {
+                enabled: false,
+                runtime_profile: "full".into(),
+                model_provider: "anthropic.off".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config.agents.insert(
+            "capped".to_string(),
+            AliasedAgentConfig {
+                model_provider: "anthropic.capped".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        assert!(config.model_provider_serves_full_history("anthropic", "tenant"));
+        assert!(!config.model_provider_serves_full_history("anthropic", "off"));
+        assert!(!config.model_provider_serves_full_history("anthropic", "capped"));
+        assert!(!config.model_provider_serves_full_history("openai", "tenant"));
     }
 
     #[test]
