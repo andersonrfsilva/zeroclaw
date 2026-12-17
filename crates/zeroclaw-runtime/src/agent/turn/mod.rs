@@ -1132,12 +1132,16 @@ fn surface_oversized_dispatch_if_needed(
     crumb_present: &mut bool,
     measured_population: u64,
     context_token_budget: usize,
+    preserve_history: bool,
 ) -> PreDispatchTrimResult {
     let before = retention_layout(history, *crumb_present);
     let outcome;
     let mut dropped_messages = 0;
     if context_token_budget == 0 || measured_population <= context_token_budget as u64 {
         outcome = PreDispatchOutcome::Fit;
+    } else if preserve_history {
+        // full_history: nothing is dropped; the caller fails above the window.
+        outcome = PreDispatchOutcome::Floor;
     } else {
         dropped_messages =
             crate::agent::history_trim::drop_oldest_whole_turn(history, *crumb_present);
@@ -2391,6 +2395,7 @@ async fn run_tool_call_loop_impl<'a>(
             &mut turn_state.crumb_present,
             tokens_before_dispatch,
             trim_budget,
+            knobs.preserve_history,
         );
         *history_has_trim_breadcrumb = turn_state.crumb_present;
         let history_was_trimmed = turn_state.history.len() != history_len_before
@@ -2495,6 +2500,7 @@ async fn run_tool_call_loop_impl<'a>(
                     &mut turn_state.crumb_present,
                     tokens_after_dispatch,
                     trim_budget,
+                    knobs.preserve_history,
                 );
                 *history_has_trim_breadcrumb = turn_state.crumb_present;
                 total_dropped_messages += trim_result.dropped_messages;
@@ -2903,6 +2909,12 @@ async fn run_tool_call_loop_impl<'a>(
                 record_llm_failure(&ctx, provider_request_model, llm_started_at, iteration, &e);
                 let recovered = if knobs.caller_recovers_context_overflow {
                     ContextRecovery::NotOverflow
+                } else if knobs.preserve_history {
+                    if zeroclaw_providers::reliable::is_context_window_exceeded(&e) {
+                        ContextRecovery::Unrecoverable
+                    } else {
+                        ContextRecovery::NotOverflow
+                    }
                 } else {
                     try_recover_context_overflow(
                         injected_memory_preamble,
@@ -6196,6 +6208,7 @@ mod trim_budget_tests {
             &mut crumb_present,
             tokens_before as u64,
             budget,
+            false,
         );
         assert_eq!(result.outcome, PreDispatchOutcome::Trimmed);
         let final_tokens = crate::agent::history::estimate_history_tokens(&history);
@@ -6209,6 +6222,7 @@ mod trim_budget_tests {
             &mut crumb_present,
             final_tokens as u64,
             budget,
+            false,
         );
         assert_eq!(floor.outcome, PreDispatchOutcome::Floor);
         let crumb = crate::agent::history_trim::breadcrumb();
@@ -6217,6 +6231,178 @@ mod trim_budget_tests {
                 .iter()
                 .any(|m| m.content == crumb.content && m.role == crumb.role),
             "final history must include the model-visible breadcrumb"
+        );
+    }
+
+    #[test]
+    fn surface_oversized_dispatch_preserves_history_when_requested() {
+        let mut history = boundary_history();
+        let original = history.clone();
+        let mut crumb_present = false;
+        let tokens_before = crate::agent::history::estimate_history_tokens(&history);
+        let result = surface_oversized_dispatch_if_needed(
+            &mut None,
+            &mut history,
+            &mut crumb_present,
+            tokens_before as u64,
+            20,
+            true,
+        );
+        assert_eq!(result.outcome, PreDispatchOutcome::Floor);
+        assert_eq!(result.dropped_messages, 0);
+        assert!(!crumb_present);
+        assert_eq!(history.len(), original.len());
+        assert!(
+            history
+                .iter()
+                .zip(&original)
+                .all(|(a, b)| a.role == b.role && a.content == b.content),
+            "preserve_history must leave the history byte for byte unchanged"
+        );
+    }
+}
+
+#[cfg(test)]
+mod preserve_history_overflow_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OverflowProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for OverflowProvider {
+        async fn chat_with_system(
+            &self,
+            _s: Option<&str>,
+            _m: &str,
+            _model: &str,
+            _t: Option<f64>,
+        ) -> Result<String> {
+            anyhow::bail!("maximum context length exceeded")
+        }
+
+        async fn chat(
+            &self,
+            _request: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _model: &str,
+            _t: Option<f64>,
+        ) -> Result<zeroclaw_providers::ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("maximum context length exceeded")
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for OverflowProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "overflow"
+        }
+    }
+
+    #[tokio::test]
+    async fn preserve_history_turns_provider_overflow_into_fatal_context_overflow() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = OverflowProvider {
+            calls: Arc::clone(&calls),
+        };
+        let tools_registry = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]);
+        let observer = crate::observability::NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let multimodal = zeroclaw_config::schema::MultimodalConfig::default();
+        let knobs = crate::agent::loop_::LoopKnobs {
+            preserve_history: true,
+            ..crate::agent::loop_::LoopKnobs::default()
+        };
+        let mut history = vec![ChatMessage::system("system")];
+        for turn in 0..6 {
+            history.push(ChatMessage::user(format!("question {turn}")));
+            history.push(ChatMessage::assistant(format!("answer {turn}")));
+        }
+        history.push(ChatMessage::user("latest question"));
+        let original = history.clone();
+
+        let err = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            exec: ResolvedAgentExecution::resolve(
+                ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "custom.overflow",
+                    model: "overflow-model",
+                    dispatch_model: "overflow-model",
+                    temperature: None,
+                },
+                ResolvedIo {
+                    tools_registry: &tools_registry,
+                    observer: &observer,
+                    silent: true,
+                    approval: None,
+                    multimodal_config: &multimodal,
+                    config: None,
+                    hooks: None,
+                    activated_tools: None,
+                    model_switch_callback: None,
+                    receipt_generator: None,
+                    security: None,
+                },
+                ResolvedRuntimeKnobs {
+                    max_tool_iterations: 3,
+                    excluded_tools: &[],
+                    dedup_exempt_tools: &[],
+                    pacing: &pacing,
+                    strict_tool_parsing: false,
+                    parallel_tools: false,
+                    max_tool_result_chars: 100_000,
+                    context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(
+                        0,
+                    ),
+                    context_limits_resolver: None,
+                    knobs: &knobs,
+                },
+            ),
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            channel_name: "test",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
+            agent_alias: None,
+            turn_id: "preserve-history-overflow",
+        })
+        .await
+        .expect_err("a provider overflow must fail the turn");
+
+        assert_eq!(
+            zeroclaw_api::turn_stop::turn_stop(&err).map(|stop| stop.code),
+            Some(zeroclaw_api::turn_stop::TurnStopCode::ContextOverflow)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no trimmed retry");
+        assert_eq!(history.len(), original.len());
+        assert!(
+            history
+                .iter()
+                .zip(&original)
+                .all(|(a, b)| a.role == b.role && a.content == b.content),
+            "preserve_history must not trim on provider overflow"
         );
     }
 }
@@ -6336,6 +6522,7 @@ mod active_route_context_tests {
             &mut false,
             tokens_before as u64,
             vision_limits.context_token_budget,
+            false,
         );
         assert!(
             trim.outcome == PreDispatchOutcome::Trimmed,

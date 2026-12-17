@@ -37,6 +37,9 @@ pub struct LoopKnobs {
     pub yield_to_steering: bool,
     /// Return provider overflows to callers that compact durable history.
     pub caller_recovers_context_overflow: bool,
+    /// Never drop, trim or summarize history to fit; a request over the model
+    /// window fails with the typed overflow error.
+    pub preserve_history: bool,
 }
 
 impl Default for LoopKnobs {
@@ -49,6 +52,7 @@ impl Default for LoopKnobs {
             provider_attempt_allowlist: None,
             yield_to_steering: false,
             caller_recovers_context_overflow: false,
+            preserve_history: false,
         }
     }
 }

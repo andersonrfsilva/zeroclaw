@@ -1752,7 +1752,8 @@ fn create_resilient_model_provider_for_alias_with_model_override(
         reliability.provider_retries,
         reliability.provider_backoff_ms,
     )
-    .with_api_keys(reliability.api_keys.clone());
+    .with_api_keys(reliability.api_keys.clone())
+    .with_context_truncation(!config.model_provider_serves_full_history(family, alias));
 
     Ok(Box::new(reliable))
 }

@@ -256,6 +256,7 @@ pub(crate) async fn finish_after_max_iterations(
                     crumb_present,
                     tokens,
                     trim_budget,
+                    knobs.preserve_history,
                 );
                 dropped_messages += trim.dropped_messages;
                 if trim.outcome == super::PreDispatchOutcome::Trimmed {

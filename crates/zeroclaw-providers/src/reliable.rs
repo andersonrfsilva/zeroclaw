@@ -2106,6 +2106,9 @@ pub struct ReliableModelProvider {
     /// Source of truth: live provider 429 / Retry-After evidence observed by
     /// this wrapper. It is intentionally in-memory and per wrapper instance.
     rate_limit_cooldowns: Mutex<HashMap<String, Instant>>,
+    /// Retry a context-window overflow once with the oldest history dropped.
+    /// Disabled for `full_history` agents, whose overflow must surface.
+    context_truncation: bool,
 }
 
 impl ReliableModelProvider {
@@ -2140,6 +2143,7 @@ impl ReliableModelProvider {
             key_index: AtomicUsize::new(0),
             model_fallbacks: HashMap::new(),
             rate_limit_cooldowns: Mutex::new(HashMap::new()),
+            context_truncation: true,
         }
     }
 
@@ -2174,6 +2178,12 @@ impl ReliableModelProvider {
     /// Set additional API keys for round-robin rotation on rate-limit errors.
     pub fn with_api_keys(mut self, keys: Vec<String>) -> Self {
         self.api_keys = keys;
+        self
+    }
+
+    /// Enable or disable the truncate-and-retry fallback on context overflow.
+    pub fn with_context_truncation(mut self, enabled: bool) -> Self {
+        self.context_truncation = enabled;
         self
     }
 
@@ -3009,6 +3019,7 @@ impl ModelProvider for ReliableModelProvider {
                             if is_context_window_exceeded(&e)
                                 && !is_non_retryable(&e)
                                 && !context_truncated
+                                && self.context_truncation
                             {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
@@ -3458,6 +3469,7 @@ impl ModelProvider for ReliableModelProvider {
                             if is_context_window_exceeded(&e)
                                 && !is_non_retryable(&e)
                                 && !context_truncated
+                                && self.context_truncation
                             {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
@@ -3835,6 +3847,7 @@ impl ModelProvider for ReliableModelProvider {
                             if is_context_window_exceeded(&e)
                                 && !is_non_retryable(&e)
                                 && !context_truncated
+                                && self.context_truncation
                             {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
@@ -10386,6 +10399,7 @@ mod tests {
     struct NativeContextOverflowMock {
         calls: Arc<AtomicUsize>,
         histories: Arc<parking_lot::Mutex<Vec<Vec<ChatMessage>>>>,
+        always_overflow: bool,
     }
 
     #[async_trait]
@@ -10412,7 +10426,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             self.histories.lock().push(request.messages.to_vec());
-            if attempt == 1 {
+            if attempt == 1 || self.always_overflow {
                 anyhow::bail!("maximum context length exceeded");
             }
             Ok(ChatResponse {
@@ -10445,6 +10459,7 @@ mod tests {
         let mock = NativeContextOverflowMock {
             calls: Arc::clone(&calls),
             histories: Arc::clone(&histories),
+            always_overflow: false,
         };
         let model_provider = ReliableModelProvider::new(
             "test",
@@ -10470,6 +10485,75 @@ mod tests {
         assert_eq!(histories.len(), 2);
         assert_eq!(histories[1][1].content, "recent request");
         assert!(histories[1].iter().all(|message| message.role != "tool"));
+    }
+
+    #[tokio::test]
+    async fn context_truncation_disabled_surfaces_overflow() {
+        let messages = context_overflow_native_tool_history();
+        let build = |enabled: bool| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let histories = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            // Truncation disabled: every attempt overflows, as a real window would.
+            let mock = NativeContextOverflowMock {
+                calls: Arc::clone(&calls),
+                histories: Arc::clone(&histories),
+                always_overflow: !enabled,
+            };
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![("local".into(), Box::new(mock) as Box<dyn ModelProvider>)],
+                2,
+                1,
+            );
+            let provider = if enabled {
+                provider
+            } else {
+                provider.with_context_truncation(false)
+            };
+            (provider, calls, histories)
+        };
+
+        let (provider, calls, histories) = build(false);
+        let err = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "local-model",
+                Some(0.0),
+            )
+            .await
+            .expect_err("full_history overflow must surface");
+        assert!(is_context_window_exceeded(&err), "{err:#}");
+        assert!(calls.load(Ordering::SeqCst) >= 1);
+        assert!(
+            histories
+                .lock()
+                .iter()
+                .all(|history| history.len() == messages.len()),
+            "no attempt may drop history when truncation is disabled"
+        );
+
+        let (provider, calls, histories) = build(true);
+        let response = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "local-model",
+                Some(0.0),
+            )
+            .await
+            .expect("default keeps the truncated retry");
+        assert_eq!(response.text.as_deref(), Some("recovered"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let histories = histories.lock();
+        assert_eq!(histories[0].len(), messages.len());
+        assert!(histories[1].len() < messages.len());
     }
 
     /// Mock that fails with context error on first N calls, then succeeds.

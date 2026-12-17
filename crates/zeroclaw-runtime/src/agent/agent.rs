@@ -4097,6 +4097,7 @@ impl Agent {
             provider_attempt_allowlist: attempt_allowlist.clone(),
             yield_to_steering: false,
             caller_recovers_context_overflow: false,
+            preserve_history: self.config.resolved.full_history,
         };
         // E3 never had pattern-based loop detection; default pacing turns it
         // on. Keep the embedder contract (an N-step identical-args tool chain
@@ -4668,6 +4669,7 @@ impl Agent {
             // stops after a tool round when a message is waiting.
             yield_to_steering: true,
             caller_recovers_context_overflow: false,
+            preserve_history: self.config.resolved.full_history,
         };
         // The streaming engine never had pattern-based loop detection; default
         // pacing turns it on. Keep the embedder contract until this surface
@@ -7467,6 +7469,91 @@ mod tests {
         fn alias(&self) -> &str {
             &self.alias
         }
+    }
+
+    async fn last_request_after_sixty_turns(
+        profile: zeroclaw_config::schema::RuntimeProfileConfig,
+    ) -> Vec<ChatMessage> {
+        let tmp = tempfile::tempdir().expect("temp workspace");
+        let mut cfg = zeroclaw_config::schema::Config::default();
+        cfg.runtime_profiles.insert("profile".into(), profile);
+        cfg.agents.insert(
+            "agent".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "profile".into(),
+                ..Default::default()
+            },
+        );
+        let agent_config = cfg
+            .resolved_agent_config("agent")
+            .expect("agent config resolves");
+        let memory_cfg = zeroclaw_config::schema::MemoryConfig {
+            backend: "none".into(),
+            ..zeroclaw_config::schema::MemoryConfig::default()
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = Agent::builder()
+            .model_provider(Box::new(TranscriptCaptureModelProvider {
+                alias: "capture".into(),
+                responses: Mutex::new(Vec::new()),
+                seen_messages: Arc::clone(&seen),
+            }))
+            .model_provider_name("capture".into())
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![],
+            ))
+            .memory(Arc::from(
+                zeroclaw_memory::create_memory(&memory_cfg, tmp.path(), None)
+                    .expect("memory creation should succeed"),
+            ))
+            .observer(Arc::from(crate::observability::NoopObserver {}))
+            .tool_dispatcher(Box::new(NativeToolDispatcher))
+            .workspace_dir(tmp.path().to_path_buf())
+            .model_name("test-model".into())
+            .temperature(Some(0.0))
+            .config(agent_config)
+            .build()
+            .expect("agent should build");
+        for turn in 1..=60 {
+            agent
+                .turn(&format!("turn-{turn:03}-marker"))
+                .await
+                .expect("turn succeeds");
+        }
+        seen.lock().last().cloned().expect("provider saw requests")
+    }
+
+    #[tokio::test]
+    async fn full_history_agent_sends_more_than_fifty_turns() {
+        let last = last_request_after_sixty_turns(zeroclaw_config::schema::RuntimeProfileConfig {
+            full_history: Some(true),
+            max_history_messages: Some(10),
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            last.iter()
+                .any(|message| message.content.contains("turn-001-marker")),
+            "the first turn must still reach the provider"
+        );
+        assert!(
+            !last.iter().any(|message| {
+                crate::agent::history::is_history_trim_breadcrumb_text(&message.content)
+            }),
+            "full_history must not insert a trim breadcrumb"
+        );
+
+        // Control: the default 50-turn cap drops the first turn.
+        let capped = last_request_after_sixty_turns(
+            zeroclaw_config::schema::RuntimeProfileConfig::default(),
+        )
+        .await;
+        assert!(
+            !capped
+                .iter()
+                .any(|message| message.content.contains("turn-001-marker")),
+            "the default cap must drop the first turn"
+        );
     }
 
     struct AlwaysFailModelProvider {
