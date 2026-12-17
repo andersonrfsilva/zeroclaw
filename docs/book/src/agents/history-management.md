@@ -106,6 +106,20 @@ kept for schema compatibility and can be renamed in a future schema version.
 Channel sender caches remain a separate exception: they count individual
 message rows and preserve their existing `0`-means-default behavior.
 
+## Complete history until `/new`
+
+`full_history = true` in a runtime profile sends the complete conversation on
+every turn until `/new`. It overrides `max_history_messages` and
+`max_context_tokens` for that profile: there is no turn or row cap, no
+proactive or reactive trimming, and the provider retry wrapper does not
+truncate history. A request that does not fit the model window fails
+explicitly; channels then ask the user to send `/new` or `/compact` instead of
+compacting on their own. With `full_history_compact_ratio` (valid in `(0, 1]`),
+channels summarize older history between turns once the cached transcript
+reaches that fraction of the model window and announce it at the start of the
+next reply. Cost per turn grows with the conversation, since every turn resends
+it whole.
+
 ## Visible trimming
 
 Whenever token-budget trimming or the whole-turn limit drops older turns, the
